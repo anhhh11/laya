@@ -21,14 +21,21 @@ the padding policy.
 """
 from .base import Backend, BackendUnavailable, bucket_shape, pad_batch, warn_fallback
 
-NAMES = ("auto", "eager", "compile", "tilelang", "onnx")
+NAMES = ("auto", "eager", "compile", "tilelang", "triton", "onnx")
 AUTO = "auto"
 
 
 def normalise(name):
     """Accept the documented spellings; anything else is a ValueError naming the choices."""
     key = str(name).strip().lower().replace("_", "-") if name is not None else "eager"
-    aliases = {"fast": "tilelang", "torch": "eager", "torch.compile": "compile", "inductor": "compile"}
+    aliases = {
+        "fast": "tilelang",
+        "torch": "eager",
+        "torch.compile": "compile",
+        "inductor": "compile",
+        "fast-triton": "triton",
+        "cuda-triton": "triton",
+    }
     key = aliases.get(key, key)
     if key not in NAMES:
         raise ValueError("unknown backend %r; use one of %s" % (name, ", ".join(NAMES)))
@@ -38,6 +45,14 @@ def normalise(name):
 def tilelang_available() -> bool:
     try:
         import tilelang  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def triton_available() -> bool:
+    try:
+        import triton  # noqa: F401
         return True
     except Exception:
         return False
@@ -54,8 +69,11 @@ def auto_policy(agent) -> str:
         return "eager"    # the accelerated forwards do not take the parallel layout's masks
     if agent.device.type == "cuda":
         import torch
-        if tilelang_available() and is_modernbert(agent.model) and agent.dtype in (torch.bfloat16, torch.float16):
-            return "tilelang"
+        if is_modernbert(agent.model) and agent.dtype in (torch.bfloat16, torch.float16):
+            if tilelang_available():
+                return "tilelang"
+            if triton_available():
+                return "triton"
         return "compile"
     return "eager"
 
@@ -77,6 +95,12 @@ def make_backend(name: str, agent, **options) -> Backend:
         except ImportError as e:
             raise BackendUnavailable("tilelang is not installed (pip install laya[fast]): %s" % e)
         return TileLangBackend(agent, **options)
+    if key == "triton":
+        try:
+            from .triton import TritonBackend
+        except ImportError as e:
+            raise BackendUnavailable("triton backend unavailable: %s" % e)
+        return TritonBackend(agent, **options)
     raise BackendUnavailable("backend %r is not a forward replacement; use laya.load(..., backend='onnx') "
                              "or laya.onnx_agent.ONNXAgent directly" % key)
 

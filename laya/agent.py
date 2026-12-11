@@ -28,6 +28,7 @@ from .common import (
     TEMP_MAX,
     TEMP_MIN,
     amp_dtype,
+    build_head,
     build_model,
     build_sequence,
     collapsed_options,
@@ -36,10 +37,15 @@ from .common import (
     answer_confidence,
     confidence_from_probs,
     check_batch_size,
+    _assemble_sequence_from_head,
+    _clear_serialized_state_cache,
+    _persistent_question_cache_limit,
+    _question_token_reuse_active,
     _resolve_noul_labels,
     _reuse_question_tokens,
     _disable_question_token_reuse,
     encode_text,
+    encode_text_batch,
     render_criterion,
     resolve_lang_temperatures,
     serialize_state,
@@ -51,6 +57,7 @@ from .common import (
     state_room,
     window_budget,
 )
+_DEFAULT_COLLATE_ITEMS = collate_items
 from .confidence import apply_confidence_gate, check_min_confidence
 from .hooks import (
     HookRegistry, PredictContext, _as_sequence, aggregate_usage, compose_hooks, dispatch,
@@ -1324,6 +1331,58 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
             items.append(item)
         return items
 
+    def _encode_state_batch(self, states: List[Union[str, dict, list]], ids: List[str],
+                            internal: Dict[str, Dict], max_len: Optional[int] = None,
+                            head_max_len: Optional[int] = None) -> List[List[Dict]]:
+        """Batch-tokenize multiple states and assemble sequences against shared question heads."""
+        max_len = self.cfg.get("max_len", 512) if max_len is None else max_len
+        head_max_len = self.cfg.get("head_max_len", 192) if head_max_len is None else head_max_len
+        mask_tok = self.tok.mask_token
+        rendered = [serialize_state(st).replace(mask_tok, " ") for st in states]
+        all_state_ids = encode_text_batch(self.tok, rendered, add_special_tokens=False)
+
+        reuse_heads = _question_token_reuse_active()
+        heads = (
+            {
+                qid: build_head(self.tok, internal[qid], head_max_len,
+                                option_order=internal[qid].get("option_order"))
+                for qid in ids
+            }
+            if reuse_heads
+            else None
+        )
+        sep_id = self.tok.sep_token_id
+        use_layout = self.parallel_options
+        encoded_batch: List[List[Dict]] = []
+        for st, state_ids in zip(states, all_state_ids):
+            truncate_left = isinstance(st, list)
+            items = []
+            for qid in ids:
+                q = internal[qid]
+                if heads is not None:
+                    seq, markers, stats, state_stats, *layout = _assemble_sequence_from_head(
+                        heads[qid], state_ids, sep_id, max_len, truncate_left, use_layout
+                    )
+                else:
+                    seq, markers, stats, state_stats, *layout = build_sequence(
+                        self.tok, st, q, max_len, head_max_len, option_order=q.get("option_order"),
+                        truncate_left=truncate_left, state_ids=state_ids, return_stats=True,
+                        return_truncation_stats=True, return_layout=use_layout)
+                n_opts = stats["options"]
+                if len(markers) != n_opts:
+                    raise ValueError(
+                        "question %r: only %d of its %d option markers fit in max_len=%d with "
+                        "head_max_len=%d spent on the question; lower head_max_len, raise max_len, "
+                        "or use fewer options"
+                        % (qid, len(markers), n_opts, max_len, head_max_len))
+                item = {"ids": seq, "markers": markers, "qtype": QTYPES[q["t"]], "options": stats,
+                        "state_stats": state_stats}
+                if layout:
+                    item["layout"] = layout[0]
+                items.append(item)
+            encoded_batch.append(items)
+        return encoded_batch
+
     def _amp_enabled_for(self, rows: int) -> bool:
         """Whether to autocast a forward with `rows` question rows.
 
@@ -1467,23 +1526,68 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
 
     def _forward(self, b: Dict):
         """Run the model on a collated batch, with the GPU->CPU OOM fallback, and return numpy outputs."""
+        if (self._backend is not None and hasattr(self._backend, "forward_probs")
+                and self.device.type == "cuda" and "option_ids" not in b
+                and not b.get("detach_encoder", False)):
+            limit = getattr(self._backend, "max_len", None)
+            if limit is not None and b["input_ids"].shape[1] > limit:
+                raise ValueError("the %s backend was built for max_len=%d; this request needs %d tokens"
+                                 % (self.backend, limit, b["input_ids"].shape[1]))
+            try:
+                with self._gate.read_lock():
+                    logits_cpu, act_probs_cpu = self._backend.forward_probs(
+                        b["input_ids"], b["attention_mask"], b["marker_pos"],
+                        b["marker_mask"], b["qtype"], lens=b.get("lens"),
+                    )
+            except (RuntimeError, torch.cuda.OutOfMemoryError) as e:
+                if not (isinstance(e, torch.cuda.OutOfMemoryError) or "memory" in str(e).lower()):
+                    raise
+            else:
+                self._amp_failures = 0
+                if torch.is_tensor(logits_cpu):
+                    lt = logits_cpu.detach().cpu().float()
+                    logits_np = lt.numpy().copy() if logits_cpu.is_pinned() else lt.numpy()
+                else:
+                    logits_np = np.asarray(logits_cpu, dtype=np.float32)
+                if torch.is_tensor(act_probs_cpu):
+                    at = act_probs_cpu.detach().cpu().float()
+                    act_np = at.numpy().copy() if act_probs_cpu.is_pinned() else at.numpy()
+                else:
+                    act_np = np.asarray(act_probs_cpu, dtype=np.float32)
+                return logits_np, act_np
         logits, act = self._infer(b)
-        return logits.float().cpu().numpy(), torch.softmax(act.float(), -1).cpu().numpy()
+        logits_f = logits.float()
+        act_probs = torch.softmax(act.float(), -1)
+        if logits_f.device.type != "cpu":
+            if logits_f.ndim == 2 and act_probs.ndim == 2 and logits_f.shape[0] == act_probs.shape[0]:
+                k = logits_f.shape[1]
+                both = torch.cat((logits_f, act_probs), dim=-1).cpu()
+                return both[:, :k].numpy(), both[:, k:].numpy()
+            logits_f, act_probs = logits_f.cpu(), act_probs.cpu()
+        return logits_f.numpy(), act_probs.numpy()
 
     def _decode_answers(self, logits, act, items: List[Dict], ids: List[str],
                         internal: Dict[str, Dict], offset: int, lang: Optional[str] = None) -> Dict[str, Any]:
         """Turn one state's logit rows (starting at `offset`) into typed answers."""
         answers = {}
         raw_rows = _option_logits(logits, items, offset)
+        lang_cfg = (
+            self.lang_temperatures.get(lang.split("-")[0].lower())
+            if (lang and self.lang_temperatures)
+            else None
+        )
+        lang_override = lang_cfg is not None
+        binning = getattr(self, "binning_map", None) if not lang_override else None
         for j, qid in enumerate(ids):
             r = offset + j
             q = internal[qid]
             k = len(items[j]["markers"])
             qt = QTYPES[q["t"]]
-            t_scale = self.temperature_by_options.get(temp_bucket(qt, k), self.temperature[qt])
-            if lang and lang.split("-")[0].lower() in self.lang_temperatures:
-                l_cfg = self.lang_temperatures[lang.split("-")[0].lower()]
-                t_scale = l_cfg["temperature_by_options"].get(temp_bucket(qt, k), l_cfg["temperature"][qt])
+            bkt = temp_bucket(qt, k)
+            if lang_cfg is not None:
+                t_scale = lang_cfg["temperature_by_options"].get(bkt, lang_cfg["temperature"][qt])
+            else:
+                t_scale = self.temperature_by_options.get(bkt, self.temperature[qt])
             z = raw_rows[j] / t_scale
             p = np.exp(z - z.max())
             p /= p.sum()
@@ -1497,17 +1601,18 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
             # callers, report both: `answer_confidence` is the calibrated one, on every
             # question type, so a caller can gate across types on a single number.
             ans_raw = answer_confidence(p, k)
-            lang_override = bool(lang and lang.split("-")[0].lower() in self.lang_temperatures)
-            if getattr(self, "binning_map", None) and not lang_override:
-                ans_conf = round(
-                    apply_binning_map(ans_raw, temp_bucket(qt, k), self.binning_map), 4
-                )
+            if binning:
+                ans_conf = round(apply_binning_map(ans_raw, bkt, binning), 4)
             else:
                 ans_conf = round(ans_raw, 4)
             ext = {"act_probability": round(float(act[r, 0]), 4)}
 
-            if q["t"] == "choice":
-                keys = list(q["crit"].keys())
+            qtype_str = q["t"]
+            if qtype_str == "choice":
+                keys = q.get("_choice_keys")
+                if keys is None:
+                    keys = tuple(q["crit"].keys())
+                    q["_choice_keys"] = keys
                 answers[qid] = {
                     "type": "choice",
                     "choice": keys[int(p.argmax())],
@@ -1516,8 +1621,14 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
                     "answer_confidence": ans_conf,
                     "action": ext,
                 }
-            elif q["t"] == "score":
-                exp_score = float((np.arange(k) * p).sum())
+            elif qtype_str == "score":
+                legend = q.get("_score_legend")
+                if legend is None:
+                    legend = {str(i): render_criterion(c) for i, c in enumerate(q["crit"])}
+                    q["_score_legend"] = legend
+                    q["_score_keys"] = tuple(legend.keys())
+                score_keys = q["_score_keys"]
+                exp_score = sum(i * float(v) for i, v in enumerate(p[:k]))
                 answers[qid] = {
                     "type": "score",
                     "score": round(exp_score, 4),
@@ -1529,8 +1640,8 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
                     # the caller happened to pass; `structured` stringifies every level it builds
                     # and `probabilities` stringifies its keys right below, so this was the one
                     # path that did not.
-                    "legend": {str(i): render_criterion(c) for i, c in enumerate(q["crit"])},
-                    "probabilities": {str(i): round(float(v), 4) for i, v in enumerate(p)},
+                    "legend": dict(legend),
+                    "probabilities": {kk: round(float(v), 4) for kk, v in zip(score_keys, p)},
                     "confidence": round(confidence_from_probs(p, k), 4),
                     "answer_confidence": ans_conf,
                     "action": ext,
@@ -1599,11 +1710,18 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
         active = compose_hooks(self.hooks, hooks, on_predict_start, on_predict_end)
         raise_errors = self.hooks_raise if hooks_raise is None else bool(hooks_raise)
         timeout = self.hooks_timeout if hooks_timeout is None else validate_timeout(hooks_timeout)
-        ctx = PredictContext(states=states, questions=questions, model=self.model_id, agent=self,
-                             max_len=max_len, head_max_len=head_max_len)
+        ctx = (
+            PredictContext(states=states, questions=questions, model=self.model_id, agent=self,
+                           max_len=max_len, head_max_len=head_max_len)
+            if active
+            else PredictContext(states=states, questions=questions, model=self.model_id, agent=self,
+                                max_len=max_len, head_max_len=head_max_len, run_id="")
+        )
         amp_stack = ExitStack()
         try:
             dispatch(active, "on_predict_start", ctx, raise_errors=raise_errors, lock=self._hooks_lock, timeout=timeout)
+            if active:
+                _clear_serialized_state_cache()
             states, questions = ctx.states, ctx.questions
             if ctx.results is None:
                 # A start hook may have normalised a bare string/dict into a list; only the value
@@ -1622,7 +1740,7 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
                     raise TypeError(
                         "state must not be None; pass a string, dict, or list"
                     )
-                if len(states) == 1:
+                if len(states) == 1 and _persistent_question_cache_limit() <= 0:
                     _disable_question_token_reuse()
                 if not states:
                     ctx.results = []
@@ -1667,7 +1785,10 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
                         window = chunk * 8 if reorder else chunk
                         for start in range(0, len(states), window):
                             part = states[start:start + window]
-                            encoded = [self._encode_state(st, ids, internal, **overrides) for st in part]
+                            if "_encode_state" not in self.__dict__ and type(self)._encode_state is Agent._encode_state:
+                                encoded = self._encode_state_batch(part, ids, internal, **overrides)
+                            else:
+                                encoded = [self._encode_state(st, ids, internal, **overrides) for st in part]
                             order = list(range(len(encoded)))
                             if reorder:
                                 order.sort(key=lambda i: max(len(item["ids"]) for item in encoded[i]))
@@ -1676,14 +1797,17 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
                                 indices = order[offset:offset + chunk]
                                 per_state_items = [encoded[i] for i in indices]
 
-                                b = collate_items(per_state_items, self.tok.pad_token_id)
+                                b = (
+                                    collate_items(per_state_items, self.tok.pad_token_id, inference=True)
+                                    if collate_items is _DEFAULT_COLLATE_ITEMS
+                                    else collate_items(per_state_items, self.tok.pad_token_id)
+                                )
                                 logits, act = self._forward(b)
-                                att = b["attention_mask"]
 
                                 row = 0
                                 for index, items in zip(indices, per_state_items):
                                     nrows = len(items)
-                                    n_tokens = int(att[row:row + nrows].sum())
+                                    n_tokens = sum(len(item["ids"]) for item in items)
                                     answers = self._decode_answers(logits, act, items, ids, internal, row,
                                                                   **({"lang": lang} if lang else {}))
                                     # Truncation is a token budget that moves with max_len, head_max_len
@@ -1730,7 +1854,7 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
             amp_stack.close()
             ctx.elapsed_ms = (time.perf_counter() - ctx.started_at) * 1000.0
             if ctx.results is not None:
-                ctx.usage = aggregate_usage(ctx.results)
+                ctx.usage = aggregate_usage(ctx.results) if active else None
                 apply_confidence_gate(ctx.results, mc)
             try:
                 record_scan = getattr(ctx, "_record_scan_results", None)

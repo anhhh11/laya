@@ -23,7 +23,16 @@ env var                    meaning                                        defaul
 ``LAYA_HOST``              bind address                                   0.0.0.0
 ``LAYA_PORT``              bind port                                      8000
 ``LAYA_DEVICE``            torch device for every checkpoint              (auto)
+``LAYA_DEVICES``           comma list of devices for parallel multi-GPU   (none)
+                           replicas (e.g. cuda:0,cuda:1); overrides
+                           LAYA_DEVICE when set
+``LAYA_BACKEND``           inference backend (auto, triton, tilelang,     (none)
+                           compile, eager)
 ``LAYA_PRELOAD``           build the checkpoints at startup, not lazily   1
+``LAYA_WARMUP``            warm up preloaded checkpoints at startup       0
+                           (captures CUDA graphs before first request)
+``LAYA_MICROBATCH_MS``     adaptive dynamic micro-batching window in ms   0 (off)
+                           for concurrent /v1/systemone calls (0 = off)
 ``LAYA_MODELS``            comma list to preload (english,multilingual,   (all)
                            typed-decisions); empty = every checkpoint
 ``LAYA_THREADS``           cap torch intra-op threads (CPU inference).    (torch
@@ -82,9 +91,17 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
+
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover -- optional dependency
+    _orjson = None
+
+_BIG_INT_RE = re.compile(rb"[0-9]{19}")
 
 # A failed inference is reported to the client as a fixed 500 so nothing about paths,
 # weights or memory state leaks, which leaves the server log as the only place the
@@ -478,6 +495,9 @@ def _predict_with_tournament(router: Any, state: Any, questions: Dict[str, Any],
     return {**result, "answers": answers, "usage": usage}
 
 
+_PUBLISHED_MODEL_IDS_CACHE: tuple = (None, None, {})
+
+
 def _published_model_ids() -> Dict[str, str]:
     """Public Hugging Face ids accepted so a client can name a checkpoint.
 
@@ -490,7 +510,14 @@ def _published_model_ids() -> Dict[str, str]:
     """
     from .router import BUNDLE_REPO, STANDALONE_MODELS
 
-    return {repo: name for name, repo in STANDALONE_MODELS.items() if repo != BUNDLE_REPO}
+    global _PUBLISHED_MODEL_IDS_CACHE
+    snap_models, snap_bundle, cached = _PUBLISHED_MODEL_IDS_CACHE
+    items = tuple(STANDALONE_MODELS.items())
+    if items == snap_models and BUNDLE_REPO == snap_bundle:
+        return cached
+    built = {repo: name for name, repo in items if repo != BUNDLE_REPO}
+    _PUBLISHED_MODEL_IDS_CACHE = (items, BUNDLE_REPO, built)
+    return built
 
 
 def _names_unpublished_source(text: str) -> bool:
@@ -1083,7 +1110,7 @@ def _state_length(state: Any) -> int:
         # never claims a length larger than the state really has.
         return over
     try:
-        return len(json.dumps(state, ensure_ascii=False))
+        rendered = json.dumps(state, ensure_ascii=False)
     except (TypeError, ValueError, RecursionError):
         # A state `serialize_state` cannot render is not a size problem, and the 413 this replaces
         # reported a count nothing had measured: `str()` raises on an integer of over 4300 digits
@@ -1094,20 +1121,16 @@ def _state_length(state: Any) -> int:
         # `json.dumps` refuses (a set, a datetime, a circular reference) used to pass the gate on
         # its `str()` and then fail inside `serialize_state`, reported as a 500 "inference failed".
         raise HTTPException(status_code=400, detail="'state' must be JSON-serializable")
+    if len(rendered) <= MAX_STATE_CHARS:
+        common_mod = sys.modules.get("laya.common")
+        if common_mod is not None:
+            common_mod._cache_serialized_state(state, rendered)
+    return len(rendered)
 
 
-def _check_request_limits(state: Any, questions: Any, max_choice_options: int = MAX_CHOICE_OPTIONS) -> None:
-    """Reject absent or oversized inference requests before tokenization (400/413)."""
+def _check_questions_limits(questions: Any, max_choice_options: int = MAX_CHOICE_OPTIONS) -> None:
     from fastapi import HTTPException
 
-    # `serialize_state(None)` is `json.dumps(None)` == the four characters `null`, so a body with
-    # no `state` key, or `"state": null`, was answered as a decision about the literal text
-    # "null" -- HTTP 200, and at ~0.94 confidence here, byte-identical to sending `"state":
-    # "null"`. Nothing downstream can tell that apart from a real string, so the check has to
-    # happen before serialization. The repo's other two surfaces already require a state:
-    # examples/server.py declares it as a required field and mcp/tools.py rejects an empty one.
-    if state is None:
-        raise HTTPException(status_code=400, detail="'state' is required")
     if not isinstance(questions, dict):
         raise HTTPException(status_code=400, detail="'questions' must be an object")
     if len(questions) > MAX_QUESTIONS:
@@ -1151,6 +1174,21 @@ def _check_request_limits(state: Any, questions: Any, max_choice_options: int = 
             detail="too many answer options across questions (%d > %d)" % (total_options, MAX_TOTAL_OPTIONS),
         )
 
+
+def _check_request_limits(state: Any, questions: Any, max_choice_options: int = MAX_CHOICE_OPTIONS) -> None:
+    """Reject absent or oversized inference requests before tokenization (400/413)."""
+    from fastapi import HTTPException
+
+    # `serialize_state(None)` is `json.dumps(None)` == the four characters `null`, so a body with
+    # no `state` key, or `"state": null`, was answered as a decision about the literal text
+    # "null" -- HTTP 200, and at ~0.94 confidence here, byte-identical to sending `"state":
+    # "null"`. Nothing downstream can tell that apart from a real string, so the check has to
+    # happen before serialization. The repo's other two surfaces already require a state:
+    # examples/server.py declares it as a required field and mcp/tools.py rejects an empty one.
+    if state is None:
+        raise HTTPException(status_code=400, detail="'state' is required")
+    _check_questions_limits(questions, max_choice_options)
+
     state_len = _state_length(state)
     if state_len > MAX_STATE_CHARS:
         raise HTTPException(status_code=413,
@@ -1190,8 +1228,16 @@ def _check_batch_limits(states: Any, questions: Any, max_choice_options: int = M
             status_code=413,
             detail="too many states in batch (%d > %d)" % (len(states), MAX_BATCH_STATES),
         )
+    if states[0] is None:
+        raise HTTPException(status_code=400, detail="'state' is required")
+    _check_questions_limits(questions, max_choice_options)
     for state in states:
-        _check_request_limits(state, questions, max_choice_options)
+        if state is None:
+            raise HTTPException(status_code=400, detail="'state' is required")
+        state_len = _state_length(state)
+        if state_len > MAX_STATE_CHARS:
+            raise HTTPException(status_code=413,
+                                detail="state too large (%d > %d chars)" % (state_len, MAX_STATE_CHARS))
 # One surrogate code point in a Python string. Compiled once: a nested body can hold many
 # strings, and `re.search` scans each at C speed, where the per-character Python loop this
 # replaced cost ~170 ms on a near-cap body on the event loop.
@@ -1290,10 +1336,36 @@ async def _read_json_body(request: Any, timeout: Optional[float] = None) -> Any:
         except ValueError:
             pass
     raw = await _read_body_capped(request, timeout)
+    maybe_surrogate = b"\\ud" in raw or b"\\uD" in raw
+    state_obj = getattr(request, "state", None)
+    if state_obj is not None:
+        try:
+            state_obj._maybe_surrogate = maybe_surrogate
+        except Exception:  # noqa: BLE001
+            pass
+    if _orjson is not None and not maybe_surrogate and not _BIG_INT_RE.search(raw):
+        try:
+            return _orjson.loads(raw)
+        except _orjson.JSONDecodeError:
+            pass
     try:
         return json.loads(raw)
     except (ValueError, RecursionError):
         raise HTTPException(status_code=400, detail="request body must be valid JSON")
+
+
+def _json_response(content: Any, headers: Optional[Dict[str, str]] = None):
+    """Serialize JSON response using `orjson` when installed, falling back to `JSONResponse`."""
+    if _orjson is not None:
+        try:
+            payload = _orjson.dumps(content)
+        except TypeError:
+            pass
+        else:
+            from fastapi import Response
+            return Response(content=payload, media_type="application/json", headers=headers)
+    from fastapi.responses import JSONResponse
+    return JSONResponse(content=content, headers=headers)
 
 
 def _apply_thread_limit():
@@ -1315,19 +1387,75 @@ def _apply_thread_limit():
     return n
 
 
-def build_router():
+def _resolve_backend() -> Optional[str]:
+    """Inference backend from ``LAYA_BACKEND``; unset leaves the Router default (eager)."""
+    raw = os.environ.get("LAYA_BACKEND", "").strip()
+    if not raw:
+        return None
+    from .backends import normalise
+
+    try:
+        name = normalise(raw)
+    except ValueError as error:
+        raise SystemExit("invalid LAYA_BACKEND %r: %s" % (raw, error)) from None
+    if name == "onnx":
+        raise SystemExit("invalid LAYA_BACKEND 'onnx': laya-serve loads PyTorch checkpoints via Router")
+    return name
+
+
+def _resolve_microbatch_ms() -> float:
+    """Adaptive micro-batching window in milliseconds from ``LAYA_MICROBATCH_MS``; 0 disables it."""
+    raw = os.environ.get("LAYA_MICROBATCH_MS", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        ms = float(raw)
+    except ValueError:
+        ms = float("nan")
+    if not math.isfinite(ms):
+        _log.warning("invalid LAYA_MICROBATCH_MS %r; micro-batching disabled", raw)
+        return 0.0
+    return ms if ms > 0 else 0.0
+
+
+def _resolve_devices() -> List[str]:
+    """Optional comma-separated device list from ``LAYA_DEVICES`` for multi-GPU workers."""
+    raw = os.environ.get("LAYA_DEVICES", "").strip()
+    if not raw:
+        return []
+    from .mcp.device import _check_torch_device
+
+    out: List[str] = []
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        kind, sep, index = item.partition(":")
+        normalised = "%s%s%s" % (kind.lower(), sep, index) if sep else kind.lower()
+        try:
+            _check_torch_device(normalised)
+        except ValueError as error:
+            raise SystemExit("invalid LAYA_DEVICES entry %r: %s" % (item, error)) from None
+        out.append(normalised)
+    return out
+
+
+def build_router(device_override: Optional[str] = None):
     """Build a Router from the environment, preloading unless told otherwise."""
-    from .mcp.device import env_device
+    from .mcp.device import env_device, router_agent
     from .router import Router
 
     _apply_thread_limit()
     # `env_device` rather than a raw read: it strips, the way `LAYA_MODELS` two lines
     # below is stripped. A value copied out of a Dockerfile or a `.env` file carries a
     # trailing newline, and torch refuses that as an invalid device string.
-    device = env_device()
+    device = device_override if device_override is not None else env_device()
     models_env = os.environ.get("LAYA_MODELS", "").strip()
     preload_names = [m.strip() for m in models_env.split(",") if m.strip()] or None
-    options = {"device": device, "auto_task_detection": _env_bool("LAYA_AUTO_TASK", False)}
+    options: Dict[str, Any] = {"device": device, "auto_task_detection": _env_bool("LAYA_AUTO_TASK", False)}
+    backend = _resolve_backend()
+    if backend is not None:
+        options["agent_kwargs"] = {"backend": backend}
     max_loaded = _resolve_max_loaded()
     if max_loaded is not None:
         options["max_loaded"] = max_loaded
@@ -1346,6 +1474,27 @@ def build_router():
         raise SystemExit(str(error)) from None
     if _env_bool("LAYA_PRELOAD", True):
         router.preload(preload_names)
+        if _env_bool("LAYA_WARMUP", False):
+            for name in list(router.loaded or []):
+                agent = router_agent(router, name)
+                if agent is not None and hasattr(agent, "warmup"):
+                    t0 = time.perf_counter()
+                    try:
+                        be = getattr(agent, "backend_object", None)
+                        if be is not None and hasattr(be, "warmup"):
+                            be.warmup()
+                        else:
+                            agent.warmup()
+                        _log.info("warmed up %s on %s in %.2fs", name, getattr(agent, "device", device),
+                                  time.perf_counter() - t0)
+                    except Exception:
+                        _log.exception("warmup failed for %s", name)
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
     return router
 
 
@@ -1353,6 +1502,7 @@ def create_app(router: Optional[Any] = None):
     """Build the FastAPI app. Pass a Router to inject one (tests); otherwise one
     is built from the environment (and preloaded) at app-creation time."""
     import asyncio
+    from collections import deque
     from concurrent.futures import ThreadPoolExecutor
     from functools import partial
 
@@ -1360,32 +1510,23 @@ def create_app(router: Optional[Any] = None):
 
     from .mcp.device import agent_device, resolve_device, router_agent
 
-    if router is None:
-        router = build_router()
-    api_key = os.environ.get("LAYA_API_KEY") or None
+    if router is not None:
+        routers = [router]
+    else:
+        devices = _resolve_devices()
+        if len(devices) > 1:
+            routers = [build_router(device_override=dev) for dev in devices]
+        elif len(devices) == 1:
+            routers = [build_router(device_override=devices[0])]
+        else:
+            routers = [build_router()]
+        router = routers[0]
 
-    # Inference is synchronous torch, and a CPU call takes hundreds of milliseconds to
-    # seconds, so it must not run on the event loop: one request would stall every
-    # other client, `GET /health` included. One worker, because one forward pass at a
-    # time is what a single CPU or GPU Agent wants (the Router already guards checkpoint
-    # lifecycle, and leaves `Agent.system_one` unguarded deliberately so concurrent
-    # predictions can share a checkpoint -- a GPU-shaped choice this endpoint does not
-    # rely on). `loop.run_in_executor` is the API the issue asked for.
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="laya-infer")
-    pool_closed = False
-    # Created on first request, not here: an `asyncio.Lock` binds to the loop that is
-    # running when it is first awaited, and `create_app` may be called before that loop
-    # exists (module scope, TestClient startup, a preload script).
-    gate: Optional[asyncio.Lock] = None
-    # Admission bound, same late-creation reason as the gate. Checked before any
-    # body byte is read and held through inference, so the bodies buffered at
-    # once stay bounded no matter how many clients connect (#330). The inference
-    # gate is still joined only after the body is complete, so a slow client
-    # holds an admission slot but never an inference slot.
+    api_key = os.environ.get("LAYA_API_KEY") or None
+    microbatch_ms = _resolve_microbatch_ms()
     max_concurrent = _resolve_max_concurrent()
     body_read_timeout = _resolve_body_read_timeout()
     admission: Optional[asyncio.Semaphore] = None
-
     idle_unload_seconds = _resolve_idle_unload_seconds()
     tournament_group = _resolve_tournament_group()
     last_request = time.monotonic()
@@ -1402,36 +1543,192 @@ def create_app(router: Optional[Any] = None):
             # pass continues after the event loop releases the gate.
             _mark_request()
 
-    def _unload_if_idle():
+    active_systemone = 0
+
+    class _Worker:
+        def __init__(self, idx: int, rtr: Any):
+            self.idx = idx
+            self.router = rtr
+            self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"laya-infer-{idx}")
+            self.pool_closed = False
+            self.gate: Optional[asyncio.Lock] = None
+            self.in_flight = 0
+            self.queue: deque = deque()
+            self.event: Optional[asyncio.Event] = None
+            self.pump_task: Optional[asyncio.Task] = None
+
+        def ensure_open(self):
+            if self.pool_closed:
+                self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"laya-infer-{self.idx}")
+                self.pool_closed = False
+            self.gate = None
+            self.event = None
+            self.pump_task = None
+            self.queue.clear()
+            self.in_flight = 0
+
+        def get_gate(self) -> asyncio.Lock:
+            if self.gate is None:
+                self.gate = asyncio.Lock()
+            return self.gate
+
+        async def _pump(self):
+            loop = asyncio.get_running_loop()
+            window_s = microbatch_ms / 1000.0
+            while True:
+                assert self.event is not None
+                await self.event.wait()
+                self.event.clear()
+                while self.queue:
+                    # Adaptive coalescing: sequential 1-by-1 calls (in_flight == 1 and
+                    # active_systemone <= 1) never pay a microbatch_ms sleep; concurrent
+                    # bursts sleep only when the queue is nearly empty (<= 2) while peers
+                    # are actively in ingress, never stalling already-formed batches.
+                    if window_s > 0.0 and len(self.queue) <= 2 and (
+                        self.in_flight > len(self.queue) or active_systemone > len(self.queue)
+                    ):
+                        await asyncio.sleep(0)
+                        if len(self.queue) <= 2 and (
+                            self.in_flight > len(self.queue) or active_systemone > len(self.queue)
+                        ):
+                            await asyncio.sleep(window_s)
+                    first = self.queue.popleft()
+                    mc0 = first[3].get("min_confidence")
+                    batch = [first]
+                    requeue = []
+                    budget_tokens = _resolve_max_batch_tokens()
+                    def _est_tokens(item) -> int:
+                        q_cnt = len(item[1]) if isinstance(item[1], dict) else 1
+                        w_tok = item[3].get("max_len") or _BATCH_ROW_TOKENS_ASSUMED
+                        return max(1, q_cnt) * int(w_tok)
+                    used_tokens = _est_tokens(first)
+                    while self.queue and len(batch) < 32:
+                        nxt = self.queue.popleft()
+                        nxt_tok = _est_tokens(nxt)
+                        if nxt[3].get("min_confidence") == mc0 and used_tokens + nxt_tok <= budget_tokens:
+                            batch.append(nxt)
+                            used_tokens += nxt_tok
+                        else:
+                            requeue.append(nxt)
+                    for item in reversed(requeue):
+                        self.queue.appendleft(item)
+                    batch = [item for item in batch if not item[4].cancelled()]
+                    if not batch:
+                        continue
+
+                    gate_lock = self.get_gate()
+                    async with gate_lock:
+                        t0 = time.perf_counter()
+                        if len(batch) == 1:
+                            st, qs, mdl, kw, fut = batch[0]
+                            if not fut.cancelled():
+                                try:
+                                    res = await loop.run_in_executor(
+                                        self.pool, _run_inference,
+                                        partial(self.router.predict, st, qs, model=mdl, **kw),
+                                    )
+                                    infer_ms = (time.perf_counter() - t0) * 1000.0
+                                    if not fut.cancelled():
+                                        fut.set_result((res, infer_ms))
+                                except BaseException as exc:  # noqa: BLE001
+                                    if not fut.cancelled():
+                                        fut.set_exception(exc)
+                        else:
+                            reqs = []
+                            for st, qs, mdl, kw, _ in batch:
+                                item_req = {"state": st, "questions": qs, "model": mdl}
+                                for k, v in kw.items():
+                                    if k != "min_confidence":
+                                        item_req[k] = v
+                                reqs.append(item_req)
+                            call_kw = {"min_confidence": mc0} if mc0 is not None else {}
+                            try:
+                                results = await loop.run_in_executor(
+                                    self.pool, _run_inference,
+                                    partial(self.router.predict_batch, reqs, **call_kw),
+                                )
+                                infer_ms = (time.perf_counter() - t0) * 1000.0
+                                for (_, _, _, _, fut), res in zip(batch, results):
+                                    if not fut.cancelled():
+                                        fut.set_result((res, infer_ms))
+                            except BaseException:  # noqa: BLE001
+                                # Isolate errors so one malformed request never fails healthy siblings.
+                                for st, qs, mdl, kw, fut in batch:
+                                    if fut.cancelled():
+                                        continue
+                                    ti = time.perf_counter()
+                                    try:
+                                        res = await loop.run_in_executor(
+                                            self.pool, _run_inference,
+                                            partial(self.router.predict, st, qs, model=mdl, **kw),
+                                        )
+                                        if not fut.cancelled():
+                                            fut.set_result((res, (time.perf_counter() - ti) * 1000.0))
+                                    except BaseException as exc:  # noqa: BLE001
+                                        if not fut.cancelled():
+                                            fut.set_exception(exc)
+
+        async def submit_single(self, state: Any, questions: Any, model: Optional[str],
+                                predict_kwargs: Dict[str, Any]):
+            loop = asyncio.get_running_loop()
+            if self.event is None:
+                self.event = asyncio.Event()
+            if self.pump_task is None or self.pump_task.done():
+                self.pump_task = asyncio.create_task(self._pump())
+            fut = loop.create_future()
+            self.in_flight += 1
+            try:
+                self.queue.append((state, questions, model, predict_kwargs, fut))
+                self.event.set()
+                return await fut
+            finally:
+                self.in_flight -= 1
+
+    workers = [_Worker(i, rtr) for i, rtr in enumerate(routers)]
+    primary = workers[0]
+    _rr = 0
+
+    def _pick_worker() -> _Worker:
+        nonlocal _rr
+        if len(workers) == 1:
+            return primary
+        best = min(workers, key=lambda w: w.in_flight)
+        # Round-robin break ties when multiple workers are idle
+        min_load = best.in_flight
+        tied = [w for w in workers if w.in_flight == min_load]
+        chosen = tied[_rr % len(tied)]
+        _rr += 1
+        return chosen
+
+    def _unload_if_idle(w: _Worker):
         # Recheck on the inference worker: a queued unload must see any forward pass that
         # finished after the reaper checked the gate. Unload and inference never overlap.
         idle_for = time.monotonic() - last_request
-        if idle_for >= idle_unload_seconds and router.loaded:
-            router.unload()
-            _log.info("idle for %.1fs: unloaded resident checkpoints", idle_for)
+        if idle_for >= idle_unload_seconds and w.router.loaded:
+            w.router.unload()
+            _log.info("idle for %.1fs: unloaded resident checkpoints (worker %d)", idle_for, w.idx)
 
     async def _idle_reaper():
         interval = max(0.05, min(idle_unload_seconds / 4.0, 5.0))
         loop = asyncio.get_running_loop()
         while True:
             await asyncio.sleep(interval)
-            if gate is not None and gate.locked():
-                continue
-            try:
-                await loop.run_in_executor(pool, _unload_if_idle)
-            except Exception:  # noqa: BLE001 -- a failed unload must not stop future attempts
-                _log.exception("idle unload failed")
+            for w in workers:
+                if w.gate is not None and w.gate.locked():
+                    continue
+                try:
+                    await loop.run_in_executor(w.pool, _unload_if_idle, w)
+                except Exception:  # noqa: BLE001 -- a failed unload must not stop future attempts
+                    _log.exception("idle unload failed")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        nonlocal pool, pool_closed, gate, admission
+        nonlocal admission
         # A host can run one app's lifespan more than once (a TestClient per test, an embedding
-        # server that restarts it). The previous shutdown closed the pool, and the gate and the
+        # server that restarts it). The previous shutdown closed the pools, and the locks and
         # admission semaphore bind to the loop they first waited on, which a restart replaces.
-        if pool_closed:
-            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="laya-infer")
-            pool_closed = False
-        gate = None
+        for w in workers:
+            w.ensure_open()
         admission = None
         reaper = asyncio.create_task(_idle_reaper()) if idle_unload_seconds else None
         try:
@@ -1443,10 +1740,16 @@ def create_app(router: Optional[Any] = None):
                     await reaper
                 except asyncio.CancelledError:
                     pass
-            # TestClient, embedded ASGI apps, and process supervisors all need
-            # the executor to drain when the app stops.
-            pool.shutdown(wait=True, cancel_futures=True)
-            pool_closed = True
+            for w in workers:
+                if w.pump_task is not None:
+                    w.pump_task.cancel()
+                    try:
+                        await w.pump_task
+                    except asyncio.CancelledError:
+                        pass
+                    w.pump_task = None
+                w.pool.shutdown(wait=True, cancel_futures=True)
+                w.pool_closed = True
 
     # Auth is enforced per route below, and FastAPI's own documentation routes are not written by
     # this module -- on a deployment with LAYA_API_KEY set they answered 200 to an unauthenticated
@@ -1552,7 +1855,6 @@ def create_app(router: Optional[Any] = None):
 
     @app.post("/v1/route")
     async def route(request: Request, authorization: Optional[str] = Header(default=None)):
-        nonlocal gate
         _check_auth(authorization)
         async with _admit():
             body = await _read_json_body(request, body_read_timeout)
@@ -1561,7 +1863,7 @@ def create_app(router: Optional[Any] = None):
             state, questions = body.get("state"), body["questions"]
             _check_request_limits(state, questions, MAX_TOURNAMENT_CHOICE_OPTIONS if tournament_group
                                   else MAX_CHOICE_OPTIONS)
-            if _has_lone_surrogate(body):
+            if getattr(getattr(request, "state", None), "_maybe_surrogate", True) and _has_lone_surrogate(body):
                 raise HTTPException(status_code=400, detail=_LONE_SURROGATE_DETAIL)
             refused = sorted(key for key in ROUTE_BODY_REFUSALS if key in body)
             if refused:
@@ -1579,10 +1881,12 @@ def create_app(router: Optional[Any] = None):
                 if value is not None:
                     route_kwargs[key] = value
 
+            w = _pick_worker()
+
             def run_route():
                 if explain:
                     try:
-                        decision = router.route(state, questions, model=model, explain=True, **route_kwargs)
+                        decision = w.router.route(state, questions, model=model, explain=True, **route_kwargs)
                     except TypeError as error:
                         # A legacy injected router may lack the keyword. Do not retry (hooks
                         # may have side effects), or mislabel an error raised inside route.
@@ -1592,7 +1896,7 @@ def create_app(router: Optional[Any] = None):
                                                 detail="this router does not support explain=True") from None
                         raise
                 else:
-                    decision = router.route(state, questions, model=model, **route_kwargs)
+                    decision = w.router.route(state, questions, model=model, **route_kwargs)
                 # Read the final on_route result, without rerunning language detection or
                 # exporting detection.mixed_segment (which can contain verbatim input).
                 result = {key: decision[key] for key in ("model", "repo", "reason")}
@@ -1601,16 +1905,13 @@ def create_app(router: Optional[Any] = None):
                     result["diagnostic"] = detection.get("diagnostic") if isinstance(detection, dict) else None
                 return result
 
-            if gate is None:
-                gate = asyncio.Lock()
             try:
-                async with gate:
+                async with w.get_gate():
                     loop = asyncio.get_running_loop()
                     # Share the inference worker, but not _run_inference: diagnostics must
                     # not refresh the idle deadline, even on failure or HTTP cancellation.
-                    result = await loop.run_in_executor(pool, run_route)
-                    from fastapi.responses import JSONResponse
-                    return JSONResponse(content=result)
+                    result = await loop.run_in_executor(w.pool, run_route)
+                    return _json_response(result)
             except HTTPException:
                 raise
             except ValueError as error:
@@ -1622,12 +1923,16 @@ def create_app(router: Optional[Any] = None):
 
     @app.post("/v1/systemone")
     async def systemone(request: Request, authorization: Optional[str] = Header(default=None)):
+        nonlocal active_systemone
         _check_auth(authorization)
         async with _admit():
-            return await _systemone_inner(request)
+            active_systemone += 1
+            try:
+                return await _systemone_inner(request)
+            finally:
+                active_systemone -= 1
 
     async def _systemone_inner(request: Request):
-        nonlocal gate
         _mark_request()
         body = await _read_json_body(request, body_read_timeout)
         if not isinstance(body, dict) or "questions" not in body:
@@ -1643,7 +1948,7 @@ def create_app(router: Optional[Any] = None):
         # from inside `build_sequence` and the client's own mistake came back as a 500
         # "inference failed". A *paired* surrogate is an ordinary astral character (an emoji) by
         # the time `json.loads` is done, so only lone ones are rejected here.
-        if _has_lone_surrogate(body):
+        if getattr(getattr(request, "state", None), "_maybe_surrogate", True) and _has_lone_surrogate(body):
             raise HTTPException(status_code=400, detail=_LONE_SURROGATE_DETAIL)
         # `getattr` rather than `router.resolve`: test doubles injected through
         # `create_app(router=...)` predate the registry-aware resolver, and a fake
@@ -1673,36 +1978,41 @@ def create_app(router: Optional[Any] = None):
         min_confidence = _validate_min_confidence(body)
         if min_confidence is not None:
             predict_kwargs["min_confidence"] = min_confidence
-        if gate is None:
-            gate = asyncio.Lock()
+        w = _pick_worker()
         try:
             # Laya's result is already Jev-shaped: {model, answers, usage, routing}.
             # hs-jev decodes `answers` and `usage` and ignores the rest.
-            async with gate:
-                loop = asyncio.get_running_loop()
-                t0 = time.perf_counter()
-                if tournament_group:
-                    run = partial(_predict_with_tournament, router, state, questions, tournament_group,
-                                  model=model, **predict_kwargs)
-                else:
-                    run = partial(router.predict, state, questions, model=model, **predict_kwargs)
-                result = await loop.run_in_executor(pool, _run_inference, run)
-                infer_ms = (time.perf_counter() - t0) * 1000.0
-                # Log while `usage` still carries the truncation report. `_project_jev_strict`
-                # drops it, and a strict client then has no other signal (#1425).
-                _warn_state_truncated(result, route="/v1/systemone", model=model, questions=questions)
-                if _env_bool("LAYA_JEV_STRICT", False):
-                    result = _project_jev_strict(result)
-                else:
-                    result = _add_jev_confidence(result)
-                from fastapi.responses import JSONResponse
-                return JSONResponse(
-                    content=result,
-                    headers={
-                        "Server-Timing": f"inference;dur={infer_ms:.2f}",
-                        "X-Inference-Time-Ms": f"{infer_ms:.2f}"
-                    }
-                )
+            if microbatch_ms > 0 and not tournament_group and hasattr(w.router, "predict_batch"):
+                result, infer_ms = await w.submit_single(state, questions, model, predict_kwargs)
+            else:
+                w.in_flight += 1
+                try:
+                    async with w.get_gate():
+                        loop = asyncio.get_running_loop()
+                        t0 = time.perf_counter()
+                        if tournament_group:
+                            run = partial(_predict_with_tournament, w.router, state, questions, tournament_group,
+                                          model=model, **predict_kwargs)
+                        else:
+                            run = partial(w.router.predict, state, questions, model=model, **predict_kwargs)
+                        result = await loop.run_in_executor(w.pool, _run_inference, run)
+                        infer_ms = (time.perf_counter() - t0) * 1000.0
+                finally:
+                    w.in_flight -= 1
+            # Log while `usage` still carries the truncation report. `_project_jev_strict`
+            # drops it, and a strict client then has no other signal (#1425).
+            _warn_state_truncated(result, route="/v1/systemone", model=model, questions=questions)
+            if _env_bool("LAYA_JEV_STRICT", False):
+                result = _project_jev_strict(result)
+            else:
+                result = _add_jev_confidence(result)
+            return _json_response(
+                result,
+                headers={
+                    "Server-Timing": f"inference;dur={infer_ms:.2f}",
+                    "X-Inference-Time-Ms": f"{infer_ms:.2f}"
+                }
+            )
         except HTTPException:
             raise
         except ValueError as e:
@@ -1727,7 +2037,6 @@ def create_app(router: Optional[Any] = None):
             return await _systemone_batch_inner(request)
 
     async def _systemone_batch_inner(request: Request):
-        nonlocal gate
         _mark_request()
         body = await _read_json_body(request, body_read_timeout)
         if not isinstance(body, dict) or "questions" not in body or "states" not in body:
@@ -1752,7 +2061,7 @@ def create_app(router: Optional[Any] = None):
         # caller's own string as a 500 "inference failed" -- with a traceback per request. Ordered
         # as on the single route: after the size checks, so `MAX_BATCH_STATES`, `MAX_STATE_CHARS`
         # and `MAX_QUESTIONS` bound what the walk can reach.
-        if _has_lone_surrogate(body):
+        if getattr(getattr(request, "state", None), "_maybe_surrogate", True) and _has_lone_surrogate(body):
             raise HTTPException(status_code=400, detail=_LONE_SURROGATE_DETAIL)
         # Same resolver fallback as `_systemone_inner`: a test double without a
         # registry-aware `resolve` keeps the built-in table it was written against.
@@ -1811,10 +2120,10 @@ def create_app(router: Optional[Any] = None):
         predict_kwargs: Dict[str, Any] = dict(item_overrides)
         if min_confidence is not None:
             predict_kwargs["min_confidence"] = min_confidence
-        if gate is None:
-            gate = asyncio.Lock()
+        w = _pick_worker()
+        w.in_flight += 1
         try:
-            async with gate:
+            async with w.get_gate():
                 loop = asyncio.get_running_loop()
 
                 def _do_batch():
@@ -1822,18 +2131,18 @@ def create_app(router: Optional[Any] = None):
                     # Narrowing runs its rounds per state, so `batch_size` and `sort_by_length`,
                     # which shape one batched pass, have nothing to apply to on that path.
                     if tournament_group and _tournament_plan(questions, tournament_group) is not None:
-                        results = [_predict_with_tournament(router, s, questions, tournament_group,
+                        results = [_predict_with_tournament(w.router, s, questions, tournament_group,
                                                             model=model, **predict_kwargs)
                                    for s in states]
-                    elif hasattr(router, "predict_batch"):
+                    elif hasattr(w.router, "predict_batch"):
                         reqs = [dict(state=s, questions=questions, model=model, **item_overrides)
                                 for s in states]
-                        results = router.predict_batch(reqs, **call_kwargs)
+                        results = w.router.predict_batch(reqs, **call_kwargs)
                     elif predict_kwargs:
-                        results = [router.predict(s, questions, model=model, **predict_kwargs)
+                        results = [w.router.predict(s, questions, model=model, **predict_kwargs)
                                    for s in states]
                     else:
-                        results = [router.predict(s, questions, model=model) for s in states]
+                        results = [w.router.predict(s, questions, model=model) for s in states]
                     total_in = sum(r.get("usage", {}).get("input_tokens", 0) for r in results)
                     total_out = sum(r.get("usage", {}).get("output_tokens", 0) for r in results)
                     return {
@@ -1842,7 +2151,7 @@ def create_app(router: Optional[Any] = None):
                     }
 
                 t0 = time.perf_counter()
-                batch_res = await loop.run_in_executor(pool, _run_inference, _do_batch)
+                batch_res = await loop.run_in_executor(w.pool, _run_inference, _do_batch)
                 infer_ms = (time.perf_counter() - t0) * 1000.0
                 # Same ordering as `/v1/systemone`: one aggregate warning, read off the
                 # items before strict projection removes their truncation fields (#1425).
@@ -1853,9 +2162,8 @@ def create_app(router: Optional[Any] = None):
                     batch_res["results"] = [_project_jev_strict(item) for item in batch_res["results"]]
                 else:
                     batch_res["results"] = [_add_jev_confidence(item) for item in batch_res["results"]]
-                from fastapi.responses import JSONResponse
-                return JSONResponse(
-                    content=batch_res,
+                return _json_response(
+                    batch_res,
                     headers={
                         "Server-Timing": f"inference;dur={infer_ms:.2f}",
                         "X-Inference-Time-Ms": f"{infer_ms:.2f}"
@@ -1868,6 +2176,8 @@ def create_app(router: Optional[Any] = None):
         except Exception:  # noqa: BLE001
             _log.exception("batch inference failed")
             raise HTTPException(status_code=500, detail="inference failed")
+        finally:
+            w.in_flight -= 1
 
     return app
 

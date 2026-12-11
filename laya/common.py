@@ -4,6 +4,8 @@ import math
 import os
 import threading
 import warnings
+import weakref
+from collections import OrderedDict
 from contextlib import nullcontext
 from contextvars import ContextVar
 from functools import wraps
@@ -46,13 +48,92 @@ def _autocast_enabled(device_type: str) -> bool:
 # `RuntimeError: Already borrowed`. Serialise encoding instead: it is a small fraction of a call
 # next to the forward pass, and this keeps the cache's single parse.
 _TOKENIZE_LOCK = threading.RLock()
+_CLEAN_BACKEND_TOKENIZERS: "OrderedDict[int, tuple]" = OrderedDict()
+_FAST_ENCODE_KWARGS = frozenset(("add_special_tokens", "truncation", "max_length"))
 _QUESTION_TOKEN_CACHE = ContextVar("laya_question_token_cache", default=None)
+_PERSISTENT_Q_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_PERSISTENT_Q_LOCK = threading.Lock()
+_SERIALIZED_STATE_CACHE: "OrderedDict[int, tuple]" = OrderedDict()
+_SERIALIZED_STATE_LOCK = threading.Lock()
+
+
+def _isolate_backend_tokenizer(tok):
+    bt = getattr(tok, "backend_tokenizer", None)
+    if bt is None or type(bt).__module__.split(".")[0] != "tokenizers":
+        return None
+    key = id(tok)
+    entry = _CLEAN_BACKEND_TOKENIZERS.get(key)
+    if entry is not None and entry[0]() is tok:
+        return entry[1]
+    clean_bt = type(bt).from_str(bt.to_str())
+    clean_bt.no_truncation()
+    clean_bt.no_padding()
+    _CLEAN_BACKEND_TOKENIZERS[key] = (weakref.ref(tok), clean_bt)
+    while len(_CLEAN_BACKEND_TOKENIZERS) > 32:
+        _CLEAN_BACKEND_TOKENIZERS.popitem(last=False)
+    return clean_bt
+
+
+def _rust_backend_tokenizer(tok):
+    if not getattr(tok, "is_fast", False) or "__call__" in getattr(tok, "__dict__", ()):
+        return None
+    bt = getattr(tok, "backend_tokenizer", None)
+    if bt is None or type(bt).__module__.split(".")[0] != "tokenizers":
+        return None
+    if not getattr(type(tok).__call__, "__module__", "").startswith("transformers."):
+        return None
+    entry = _CLEAN_BACKEND_TOKENIZERS.get(id(tok))
+    if entry is not None and entry[0]() is tok:
+        return entry[1]
+    if bt.truncation is None and bt.padding is None:
+        return bt
+    with _TOKENIZE_LOCK:
+        return _isolate_backend_tokenizer(tok)
+
+
+def _persistent_question_cache_limit() -> int:
+    raw = os.environ.get("LAYA_QUESTION_CACHE_SIZE", "").strip()
+    if not raw:
+        return 0
+    try:
+        n = int(raw)
+    except ValueError:
+        return 0
+    return n if n > 0 else 0
 
 
 def encode_text(tok, text, **kwargs):
-    """Tokenize `text` while holding the lock a shared fast tokenizer needs."""
+    """Tokenize `text` safely on shared fast tokenizers without mutating truncation/padding state."""
+    if isinstance(text, str) and (
+        not kwargs
+        or (
+            kwargs.keys() <= _FAST_ENCODE_KWARGS
+            and (not kwargs.get("truncation") or kwargs.get("add_special_tokens") is False)
+        )
+    ):
+        bt = _rust_backend_tokenizer(tok)
+        if bt is not None:
+            ids = bt.encode(text, add_special_tokens=bool(kwargs.get("add_special_tokens", True))).ids
+            if kwargs.get("truncation") and kwargs.get("max_length") is not None:
+                ids = ids[: kwargs["max_length"]]
+            return {"input_ids": ids}
     with _TOKENIZE_LOCK:
+        if getattr(tok, "is_fast", False):
+            _isolate_backend_tokenizer(tok)
         return tok(text, **kwargs)
+
+
+def encode_text_batch(tok, texts: Sequence[str], add_special_tokens: bool = False) -> List[List[int]]:
+    """Batch-tokenize `texts` lock-free when backed by a Rust fast tokenizer."""
+    if not texts:
+        return []
+    bt = _rust_backend_tokenizer(tok)
+    if bt is not None:
+        if len(texts) == 1:
+            return [bt.encode(texts[0], add_special_tokens=add_special_tokens).ids]
+        batch_fn = getattr(bt, "encode_batch_fast", None) or bt.encode_batch
+        return [enc.ids for enc in batch_fn(list(texts), add_special_tokens=add_special_tokens)]
+    return [encode_text(tok, t, add_special_tokens=add_special_tokens)["input_ids"] for t in texts]
 
 
 def _reuse_question_tokens(fn):
@@ -77,24 +158,65 @@ def _disable_question_token_reuse():
         scope["tokens"] = None
 
 
+def _question_token_reuse_active() -> bool:
+    scope = _QUESTION_TOKEN_CACHE.get()
+    return scope is not None and scope["tokens"] is not None and scope["thread"] == threading.get_ident()
+
+
 def _encode_question_text(tok, text, **kwargs):
     scope = _QUESTION_TOKEN_CACHE.get()
     cache = scope["tokens"] if scope is not None and scope["thread"] == threading.get_ident() else None
-    if cache is None:
-        return encode_text(tok, text, **kwargs)["input_ids"]
-    # Key the rendered, mask-sanitized text and encoding settings, not a JSON question:
-    # option order, structured criteria and custom noul labels must keep their meaning.
     key = (id(tok), text, tuple(kwargs.items()))
-    if key not in cache:
+    if cache is not None and key in cache:
+        return list(cache[key][1])
+
+    limit = _persistent_question_cache_limit()
+    if limit > 0:
+        with _PERSISTENT_Q_LOCK:
+            entry = _PERSISTENT_Q_CACHE.get(key)
+            if entry is not None and entry[0] is tok:
+                _PERSISTENT_Q_CACHE.move_to_end(key)
+                if cache is not None:
+                    cache[key] = entry
+                return list(entry[1])
+
+    ids = tuple(encode_text(tok, text, **kwargs)["input_ids"])
+    if cache is not None:
         # Keep the tokenizer alive so its identity cannot be reused within this scope.
-        cache[key] = (tok, tuple(encode_text(tok, text, **kwargs)["input_ids"]))
+        cache[key] = (tok, ids)
+    if limit > 0:
+        with _PERSISTENT_Q_LOCK:
+            _PERSISTENT_Q_CACHE[key] = (tok, ids)
+            _PERSISTENT_Q_CACHE.move_to_end(key)
+            while len(_PERSISTENT_Q_CACHE) > limit:
+                _PERSISTENT_Q_CACHE.popitem(last=False)
     # Sequence assembly must not mutate token lists retained for later states.
-    return list(cache[key][1])
+    return list(ids)
+
+
+def _cache_serialized_state(state: Any, rendered: str) -> None:
+    if not isinstance(state, (dict, list)):
+        return
+    with _SERIALIZED_STATE_LOCK:
+        _SERIALIZED_STATE_CACHE[id(state)] = (state, rendered)
+        while len(_SERIALIZED_STATE_CACHE) > 128:
+            _SERIALIZED_STATE_CACHE.popitem(last=False)
+
+
+def _clear_serialized_state_cache() -> None:
+    if _SERIALIZED_STATE_CACHE:
+        with _SERIALIZED_STATE_LOCK:
+            _SERIALIZED_STATE_CACHE.clear()
 
 
 def serialize_state(state: Union[str, dict, list]) -> str:
     if isinstance(state, str):
         return state
+    if _SERIALIZED_STATE_CACHE:
+        with _SERIALIZED_STATE_LOCK:
+            entry = _SERIALIZED_STATE_CACHE.pop(id(state), None)
+        if entry is not None and entry[0] is state:
+            return entry[1]
     return json.dumps(state, ensure_ascii=False)
 
 
@@ -223,6 +345,37 @@ def build_sequence(
     return (ids, markers, stats) + extra
 
 
+def _assemble_sequence_from_head(
+    head,
+    state_ids: List[int],
+    sep_token_id: int,
+    max_len: int,
+    truncate_left: bool,
+    return_layout: bool,
+):
+    head_ids, head_markers, stats = head
+    head_len = len(head_ids)
+    room = max(0, max_len - head_len - 1)
+    n_state = len(state_ids)
+    st = state_ids[max(0, n_state - room):] if truncate_left else state_ids[:room]
+    ids = head_ids + st + [sep_token_id]
+    layout = parallel_layout(head_markers, head_len, len(ids)) if return_layout else None
+    if len(ids) > max_len:
+        ids = ids[:max_len]
+        markers = [m for m in head_markers if m < max_len]
+    else:
+        markers = list(head_markers)
+    state_stats = {
+        "state_tokens": n_state,
+        "state_tokens_used": len(st),
+        "state_tokens_dropped": n_state - len(st),
+        "truncated": len(st) < n_state,
+    }
+    if return_layout:
+        return ids, markers, stats, state_stats, {k: v[:max_len] for k, v in layout.items()}
+    return ids, markers, stats, state_stats
+
+
 def build_head(tok, q: Dict, head_max_len: int = 192, option_order: Optional[List[int]] = None):
     """The question half of a sequence: `[CLS] <type> instructions [SEP] [MASK] opt0 [MASK] opt1 ... [SEP]`.
 
@@ -233,6 +386,9 @@ def build_head(tok, q: Dict, head_max_len: int = 192, option_order: Optional[Lis
     `option_order`, and the stats dict `build_sequence` returns for `return_stats`.
     """
     mask_tok = tok.mask_token
+    mask_id = tok.mask_token_id
+    cls_id = tok.cls_token_id
+    sep_id = tok.sep_token_id
     opts = render_options(q)
     order = option_order if option_order is not None else list(range(len(opts)))
     ins = str(q["ins"]).replace(mask_tok, " ")
@@ -249,7 +405,7 @@ def build_head(tok, q: Dict, head_max_len: int = 192, option_order: Optional[Lis
             truncation=True,
             max_length=48,
         )
-        opt_ids.append([tok.mask_token_id] + opt_tokens)
+        opt_ids.append([mask_id] + opt_tokens)
     opt_budget = head_max_len - sum(len(o) for o in opt_ids)
     per_option = None
     if opt_budget < 16:
@@ -258,12 +414,12 @@ def build_head(tok, q: Dict, head_max_len: int = 192, option_order: Optional[Lis
         opt_ids = [o[:per] for o in opt_ids]
         opt_budget = head_max_len - sum(len(o) for o in opt_ids)
     head_ids = head_ids[: max(8, opt_budget)]
-    ids = [tok.cls_token_id] + head_ids + [tok.sep_token_id]
+    ids = [cls_id] + head_ids + [sep_id]
     markers = []
     for o in opt_ids:
         markers.append(len(ids))
         ids.extend(o)
-    ids.append(tok.sep_token_id)
+    ids.append(sep_id)
     # Two options that share a prefix can come out of the cut as the same token span: the marker
     # count still matches the option count, so the guard in `Agent._encode_state` passes and
     # nothing downstream can tell that the question lost the ability to name them apart. Counted
@@ -1156,28 +1312,32 @@ def amp_dtype(name: Optional[str]) -> torch.dtype:
     return torch.bfloat16 if name == "bf16" else torch.float16
 
 
-def collate_items(batch, pad_id: int):
+def collate_items(batch, pad_id: int, inference: bool = False):
     items = [it for group in batch for it in group]
     if not items:
         return None
-    n, L = len(items), max(len(it["ids"]) for it in items)
+    n = len(items)
+    lens_list = [len(it["ids"]) for it in items]
+    L = max(lens_list)
     kmax = max(len(it["markers"]) for it in items)
     ids = np.full((n, L), pad_id, dtype=np.int64)
     att = np.zeros((n, L), dtype=np.int64)
     mpos = np.zeros((n, kmax), dtype=np.int64)
     mmask = np.zeros((n, kmax), dtype=bool)
-    has_target = any("target" in it for it in items)
+    has_target = (not inference) and any("target" in it for it in items)
     target = np.zeros((n, kmax), dtype=np.float32) if has_target else None
+    qtypes = np.empty(n, dtype=np.int64)
 
     for i, it in enumerate(items):
         it_ids = it["ids"]
-        l_ids = len(it_ids)
+        l_ids = lens_list[i]
         ids[i, :l_ids] = it_ids
         att[i, :l_ids] = 1
         markers = it["markers"]
         k = len(markers)
         mpos[i, :k] = markers
         mmask[i, :k] = True
+        qtypes[i] = it["qtype"]
         if has_target and "target" in it:
             t = it["target"]
             if len(t) > k:
@@ -1196,12 +1356,14 @@ def collate_items(batch, pad_id: int):
         "attention_mask": torch.from_numpy(att),
         "marker_pos": torch.from_numpy(mpos),
         "marker_mask": torch.from_numpy(mmask),
-        "qtype": torch.from_numpy(np.array([it["qtype"] for it in items], dtype=np.int64)),
-        "label": torch.from_numpy(np.array([it.get("label", -1) for it in items], dtype=np.int64)),
-        "meta": [{k: it[k] for k in it if k not in ("ids", "markers", "target", "layout")} for it in items],
+        "qtype": torch.from_numpy(qtypes),
+        "lens": torch.from_numpy(np.asarray(lens_list, dtype=np.int32)),
     }
-    if target is not None:
-        res["target"] = torch.from_numpy(target)
+    if not inference:
+        res["label"] = torch.from_numpy(np.array([it.get("label", -1) for it in items], dtype=np.int64))
+        res["meta"] = [{k: it[k] for k in it if k not in ("ids", "markers", "target", "layout")} for it in items]
+        if target is not None:
+            res["target"] = torch.from_numpy(target)
     if any("layout" in it for it in items):
         # All or none: a batch that mixes layouts would run half its rows through the wrong masks
         if not all("layout" in it for it in items):
@@ -1209,7 +1371,7 @@ def collate_items(batch, pad_id: int):
         pos = np.zeros((n, L), dtype=np.int64)
         opt = np.zeros((n, L), dtype=np.int64)
         for i, it in enumerate(items):
-            l_ids = len(it["ids"])
+            l_ids = lens_list[i]
             pos[i, :l_ids] = it["layout"]["position_ids"]
             opt[i, :l_ids] = it["layout"]["option_ids"]
         res["position_ids"], res["option_ids"] = torch.from_numpy(pos), torch.from_numpy(opt)

@@ -15,7 +15,6 @@ pass an explicit model or `lang=` when you already know the language.
 import bisect
 import re
 import unicodedata
-from collections import Counter
 from collections.abc import Mapping
 from typing import Dict, Iterator, List, Optional, Union
 
@@ -373,6 +372,17 @@ _EN_ONLY_WORDS = _STOP["en"] - _SHARED_WORDS
 # ... van" is ordinary Dutch, and deduping it moved 14 of those rows while rescuing no English one.
 _EN_COLLISION_WORDS = {"come", "son", "do", "care", "todo", "im", "per", "plus"} & {
     w for lg, sw in _STOP.items() if lg != "en" for w in sw}
+_NON_EN_LANGS = tuple(lg for lg in _STOP if lg != "en")
+_STOP_BY_WORD = {
+    w: (
+        w in _EN_COLLISION_WORDS,
+        w not in _SHARED_WORDS,
+        tuple(lg for lg, sw in _STOP.items() if w in sw),
+    )
+    for w in {word for words in _STOP.values() for word in words}
+}
+_DROP_ASCII_LETTERS = str.maketrans("", "", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+_ASCII_WORD = re.compile(r"[a-z]+")
 
 _WORD = re.compile(r"[^\W\d_]+", re.UNICODE)
 # A token whose dot or @ joins word characters is an identifier, not prose: `github.com`,
@@ -471,6 +481,8 @@ def _script_counts(text: str) -> Dict[str, int]:
     is the last key. `analyse` needs both the dominant script and the per-script fractions, and
     used to walk the text twice (once per function) to get them; one pass serves both.
     """
+    if text.isascii():
+        return {"latin": len(text) - len(text.translate(_DROP_ASCII_LETTERS))}
     counts: Dict[str, int] = {}
     latin = 0
     for ch in text:
@@ -629,13 +641,20 @@ def latin_profile(text: str) -> Dict[str, object]:
 
 def _latin_profile(text: str, diagnostic=None) -> Dict[str, object]:
     # 'İ'.lower() is 'i' + a combining dot, which matches no word list
-    words = _WORD.findall(_IDENTIFIER.sub(" ", text).replace("İ", "i").lower())
-    lowered = text.lower()
-    diac = sum(1 for ch in lowered if ch in _NON_EN_DIACRITICS)
-    diac_rate = diac / max(1, len(lowered))
-    non_english = diac_rate >= NON_EN_DIACRITIC_RATE
-    nordic_overlap = bool(set(words) & _NORDIC_OVERLAP_WORDS) and not bool(set(words) & _EN_ONLY_WORDS)
-    if 1 < len(words) < 4 and set(words) & _SHORT_SWEDISH_WORDS:
+    cleaned = _IDENTIFIER.sub(" ", text) if ("." in text or "@" in text) else text
+    if text.isascii():
+        words = _ASCII_WORD.findall(cleaned.lower())
+        diac_rate = 0.0
+        non_english = False
+    else:
+        words = _WORD.findall(cleaned.replace("İ", "i").lower())
+        lowered = text.lower()
+        diac = sum(1 for ch in lowered if ch in _NON_EN_DIACRITICS)
+        diac_rate = diac / max(1, len(lowered))
+        non_english = diac_rate >= NON_EN_DIACRITIC_RATE
+    word_set = set(words)
+    nordic_overlap = not word_set.isdisjoint(_NORDIC_OVERLAP_WORDS) and word_set.isdisjoint(_EN_ONLY_WORDS)
+    if 1 < len(words) < 4 and not word_set.isdisjoint(_SHORT_SWEDISH_WORDS):
         if diagnostic is not None:
             diagnostic["reason"] = "short_swedish"
         return {"language": "sv", "english_hits": 0, "diacritic_rate": diac_rate,
@@ -647,18 +666,38 @@ def _latin_profile(text: str, diagnostic=None) -> Dict[str, object]:
                 "looks_non_english": non_english or nordic_overlap}
 
     # A collision word counts once however often it repeats; every other word counts its hits.
-    counts = Counter(words)
-    scores = {lg: sum(1 if w in _EN_COLLISION_WORDS else n for w, n in counts.items() if w in sw)
-              for lg, sw in _STOP.items()}
+    scores: Dict[str, int] = {}
+    evidenced_langs = set()
+    seen_collision = None
+    for w in words:
+        entry = _STOP_BY_WORD.get(w)
+        if entry is None:
+            continue
+        is_coll, is_own, langs = entry
+        if is_coll:
+            if seen_collision is None:
+                seen_collision = {w}
+            elif w in seen_collision:
+                continue
+            else:
+                seen_collision.add(w)
+        for lg in langs:
+            scores[lg] = scores.get(lg, 0) + 1
+            if is_own and lg != "en":
+                evidenced_langs.add(lg)
     en = scores.get("en", 0)
     # Only a language that matched at least one word no other list claims may be named. Without
     # that condition the top score can be pure overlap -- `la` and `e` in Romanian text made
     # Italian the winner -- which is a guess dressed as a detection. Such a language is dropped
     # from the running rather than merely losing the tie, so a lesser score with real evidence
     # still gets named, and the text stays undecided when no list has any.
-    evidenced = {lg: s for lg, s in scores.items()
-                 if lg != "en" and any(w not in _SHARED_WORDS for w in set(words) & _STOP[lg])}
-    best_lg, best = max(evidenced.items(), key=lambda kv: kv[1], default=(None, 0))
+    best_lg, best = None, 0
+    if evidenced_langs:
+        for lg in _NON_EN_LANGS:
+            if lg in evidenced_langs:
+                s = scores[lg]
+                if best_lg is None or s > best:
+                    best_lg, best = lg, s
 
     lang = None
     if best_lg and best >= max(2, en + 2):
@@ -711,6 +750,7 @@ _JOINED = re.compile(r"[^\W_][._/\\][^\W_]")
 # are hockey teams, states, time zones and radio bands, not French or Portuguese. A segment written
 # entirely in capitals keeps its words -- a customer shouting in Portuguese is still Portuguese.
 _LETTER_RUN = re.compile(r"[^\W\d_]{2,}")
+_ASCII_ACRONYM = re.compile(r"(?<![A-Za-z])[A-Z]{2,}(?![A-Za-z])")
 # ...but a line of nothing but acronyms has no lowercase either, so it skips the blanking above
 # and is read as prose. `MON DES EST LA` -- a hockey team, a state, a time zone and an airport --
 # was named French, and `STORES LOS ANGELES LAS VEGAS EL PASO CLOSED` Spanish. An all-caps line
@@ -812,12 +852,15 @@ def _named_prose_language(segment: str):
     segment in all capitals keeps its acronym-shaped tokens -- shouting is not a foreign language
     -- so it must also clear `_shouted_evidence`.
     """
-    if not segment.strip() or _CODE_LINE.search(segment):
+    if len(segment) < 7 or not segment.strip() or _CODE_LINE.search(segment):
         return None
     prose = " ".join(tok for tok in segment.split() if not _JOINED.search(tok))
     shouted = _shouted(prose)
     if not shouted:
-        prose = _LETTER_RUN.sub(lambda m: " " if m.group().isupper() else m.group(), prose)
+        if prose.isascii():
+            prose = _ASCII_ACRONYM.sub(" ", prose)
+        else:
+            prose = _LETTER_RUN.sub(lambda m: " " if m.group().isupper() else m.group(), prose)
     tokens = _WORD.findall(prose)
     if len(tokens) < 4:
         return None
@@ -832,6 +875,30 @@ def _named_prose_language(segment: str):
     return lang
 
 
+def _scan_non_english_segment(state: Union[str, bytes, Mapping, list, None], max_chars: int = 4000,
+                              diagnostic=None):
+    seen = 0
+    all_ascii_under_cap = True
+    paths = [] if diagnostic is not None else None
+    for index, leaf in enumerate(_iter_text(state, _paths=paths)):
+        if all_ascii_under_cap and not leaf.isascii():
+            all_ascii_under_cap = False
+        for line, seg in enumerate(leaf.split("\n"), 1):
+            if seen >= max_chars:
+                return None, False
+            if len(seg) > max_chars - seen:
+                all_ascii_under_cap = False
+                seg = seg[:max_chars - seen]
+            seen += len(seg)
+            lang = _named_prose_language(seg)
+            if lang:
+                if diagnostic is not None:
+                    diagnostic.update(stage="segment", reason="named_segment",
+                                      source=_diagnostic_source(paths, index, line))
+                return (lang, seg.strip()), all_ascii_under_cap
+    return None, all_ascii_under_cap
+
+
 def _non_english_segment(state: Union[str, bytes, Mapping, list, None], max_chars: int = 4000,
                          diagnostic=None):
     """First line or field that, read on its own, is named a non-English language, else None.
@@ -843,21 +910,8 @@ def _non_english_segment(state: Union[str, bytes, Mapping, list, None], max_char
     compounds are not words. This adds no new way to call English text foreign; it only stops a
     longer English part from outvoting a foreign one. Reads at most `max_chars` characters in all.
     """
-    seen = 0
-    paths = [] if diagnostic is not None else None
-    for index, leaf in enumerate(_iter_text(state, _paths=paths)):
-        for line, seg in enumerate(leaf.split("\n"), 1):
-            if seen >= max_chars:
-                return None
-            seg = seg[:max_chars - seen]
-            seen += len(seg)
-            lang = _named_prose_language(seg)
-            if lang:
-                if diagnostic is not None:
-                    diagnostic.update(stage="segment", reason="named_segment",
-                                      source=_diagnostic_source(paths, index, line))
-                return lang, seg.strip()
-    return None
+    found, _ = _scan_non_english_segment(state, max_chars=max_chars, diagnostic=diagnostic)
+    return found
 
 
 def _diagnostic_source(paths, index, line):
@@ -871,26 +925,39 @@ def _analyse_text(text: str, diagnostic=None) -> Dict[str, object]:
     Does not look for a foreign line inside mostly-English text. `analyse` does that, because it
     needs the original state and not only the joined window.
     """
-    counts = _script_counts(text)
-    prof = _profile_from_counts(counts)
-    script = _script_from_counts(counts)
-    non_latin = round(1.0 - prof.get("latin", 0.0), 4) if prof else 0.0
-    n_non_latin = round(non_latin * sum(ch.isalpha() for ch in text))
-    if (script == "latin" and _non_latin_words(text)
-            and _non_latin_carries(non_latin, n_non_latin)):
-        script = max((s for s in prof if s != "latin"), key=prof.get)
-    if script == "unknown":
-        if diagnostic is not None:
-            diagnostic["reason"] = "no_letters"
-        return {"script": "unknown", "script_profile": prof, "language": None,
-                "is_english": True, "language_undecided": True, "diacritic_rate": 0.0,
-                "non_latin_fraction": 0.0, "mixed_segment": None}
-    if script != "latin":
-        if diagnostic is not None:
-            diagnostic["reason"] = "non_latin_script"
-        return {"script": script, "script_profile": prof, "language": None,
-                "is_english": False, "language_undecided": True, "diacritic_rate": 0.0,
-                "non_latin_fraction": non_latin, "mixed_segment": None}
+    if text.isascii():
+        latin = len(text) - len(text.translate(_DROP_ASCII_LETTERS))
+        if latin == 0:
+            if diagnostic is not None:
+                diagnostic["reason"] = "no_letters"
+            return {"script": "unknown", "script_profile": {}, "language": None,
+                    "is_english": True, "language_undecided": True, "diacritic_rate": 0.0,
+                    "non_latin_fraction": 0.0, "mixed_segment": None}
+        prof = {"latin": 1.0}
+        script = "latin"
+        non_latin = 0.0
+        n_non_latin = 0
+    else:
+        counts = _script_counts(text)
+        prof = _profile_from_counts(counts)
+        script = _script_from_counts(counts)
+        non_latin = round(1.0 - prof.get("latin", 0.0), 4) if prof else 0.0
+        n_non_latin = round(non_latin * sum(ch.isalpha() for ch in text))
+        if (script == "latin" and _non_latin_words(text)
+                and _non_latin_carries(non_latin, n_non_latin)):
+            script = max((s for s in prof if s != "latin"), key=prof.get)
+        if script == "unknown":
+            if diagnostic is not None:
+                diagnostic["reason"] = "no_letters"
+            return {"script": "unknown", "script_profile": prof, "language": None,
+                    "is_english": True, "language_undecided": True, "diacritic_rate": 0.0,
+                    "non_latin_fraction": 0.0, "mixed_segment": None}
+        if script != "latin":
+            if diagnostic is not None:
+                diagnostic["reason"] = "non_latin_script"
+            return {"script": script, "script_profile": prof, "language": None,
+                    "is_english": False, "language_undecided": True, "diacritic_rate": 0.0,
+                    "non_latin_fraction": non_latin, "mixed_segment": None}
     prof_lat = _latin_profile(text, diagnostic)
     lang = prof_lat["language"]
     # The acronym bar belongs here too, not only in the segment scan. The scan runs only once a
@@ -1045,9 +1112,22 @@ def analyse(state: Union[str, bytes, Mapping, list, None], *, explain: bool = Fa
     calibrated confidence or the router's final model choice.
     """
     diagnostic = {"stage": "whole_state", "reason": None, "source": None} if explain else None
+    if isinstance(state, str) and "\n" not in state and len(state) <= 4000:
+        result = _analyse_text(state, diagnostic)
+        if diagnostic is not None:
+            result["diagnostic"] = diagnostic
+        return result
+    if type(state) is dict and len(state) == 1:
+        only_val = next(iter(state.values()))
+        if type(only_val) is str and "\n" not in only_val and len(only_val) <= 4000:
+            result = _analyse_text(only_val, diagnostic)
+            if diagnostic is not None:
+                result["diagnostic"] = diagnostic
+            return result
     result = _analyse_text(state_text(state), diagnostic)
     if diagnostic is not None:
         result["diagnostic"] = diagnostic
+    skip_leaf_pass = False
     if result["script"] == "latin" and result["is_english"]:
         # A Portuguese ticket with an English stack trace, error payload or form template reads as
         # English as a whole, because the English part is longer -- yet the part a question is about
@@ -1058,8 +1138,11 @@ def analyse(state: Union[str, bytes, Mapping, list, None], *, explain: bool = Fa
         # a single line has no other part to be outvoted by, and was just read whole
         it = iter(_iter_text(state))
         first = next(it, None)
-        if first is not None and ("\n" in first or next(it, None) is not None):
-            found = _non_english_segment(state, diagnostic=diagnostic)
+        if first is None:
+            return result
+        has_more = "\n" in first or next(it, None) is not None
+        if has_more:
+            found, all_ascii_under_cap = _scan_non_english_segment(state, diagnostic=diagnostic)
             if found:
                 lang, mixed = found
                 result = dict(result)
@@ -1067,9 +1150,13 @@ def analyse(state: Union[str, bytes, Mapping, list, None], *, explain: bool = Fa
                 result["is_english"] = False
                 result["language_undecided"] = False
                 result["mixed_segment"] = mixed
+            elif all_ascii_under_cap:
+                skip_leaf_pass = True
+        elif len(first) <= 4000:
+            return result
     # A plain string was just read whole. A structured state can still hide a message past the
     # segment cap, or in a script `latin_profile` does not name.
-    if isinstance(state, (str, bytes, bytearray)) or state is None or not result["is_english"]:
+    if skip_leaf_pass or isinstance(state, (str, bytes, bytearray)) or state is None or not result["is_english"]:
         return result
     best_n = -1
     best: Optional[Dict[str, object]] = None

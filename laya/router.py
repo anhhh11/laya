@@ -31,12 +31,15 @@ import contextvars
 import gc
 import inspect
 import json
+import math
 import os
 import re
+import sys
 import threading
 import time
 import warnings
 from collections.abc import Sequence as SequenceABC
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .confidence import apply_confidence_gate, check_min_confidence
@@ -238,6 +241,32 @@ def match_typed_decisions_workflow(questions: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+_JSON_SCALARS = (str, int, float, bool, type(None))
+
+
+def _same_question_schema(a: Any, b: Any, _depth: int = 0) -> bool:
+    """Fast order-sensitive structural equality for JSON question dicts without serializing."""
+    if a is b:
+        return True
+    ta = type(a)
+    if ta is not type(b) or _depth > 8:
+        return False
+    if ta in _JSON_SCALARS:
+        return a == b and not (ta is float and (math.isnan(a) or math.isnan(b)))
+    if ta is dict:
+        if len(a) != len(b):
+            return False
+        for (ka, va), (kb, vb) in zip(a.items(), b.items()):
+            if type(ka) is not type(kb) or ka != kb or not _same_question_schema(va, vb, _depth + 1):
+                return False
+        return True
+    if ta is list:
+        if len(a) != len(b):
+            return False
+        return all(_same_question_schema(va, vb, _depth + 1) for va, vb in zip(a, b))
+    return False
+
+
 def _question_schema(questions: Dict[str, Any]) -> str:
     """Order-sensitive signature of a question schema, for sharing forward passes.
 
@@ -283,6 +312,18 @@ def _english_from_code(value: Any) -> Optional[bool]:
     return primary in _ENGLISH_SUBTAGS
 
 
+@lru_cache(maxsize=256)
+def _cached_takes_kwarg(target, is_bound: bool, name: str) -> bool:
+    try:
+        params = list(inspect.signature(target).parameters.values())
+    except Exception:
+        return True
+    if is_bound and params:
+        params = params[1:]
+    return any((p.name == name and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
+               or p.kind is p.VAR_KEYWORD for p in params)
+
+
 def _takes_kwarg(fn, name: str) -> bool:
     """Whether `fn` can be given `name=` as a keyword, read from its signature.
 
@@ -290,6 +331,17 @@ def _takes_kwarg(fn, name: str) -> bool:
     docstring argues about the parameter kind and about a signature `inspect` cannot read applies
     here unchanged, because this is the same body.
     """
+    func = getattr(fn, "__func__", None)
+    if func is not None and getattr(fn, "__self__", None) is not None:
+        try:
+            return _cached_takes_kwarg(func, True, name)
+        except TypeError:
+            pass
+    elif inspect.isfunction(fn) or inspect.isbuiltin(fn):
+        try:
+            return _cached_takes_kwarg(fn, False, name)
+        except TypeError:
+            pass
     try:
         params = inspect.signature(fn).parameters.values()
     except Exception:                      # see `_takes_lang`: any failure to introspect means "unknown"
@@ -1031,6 +1083,10 @@ class Router(HookRegistry):
 
         Concurrent callers share a single Agent instead of building duplicates.
         """
+        if type(name) is str:
+            cached = self._agents.get(name)
+            if cached is not None and self._order and self._order[-1] == name:
+                return cached
         key = self.resolve(name)
         while True:
             with self._lock:
@@ -1082,9 +1138,11 @@ class Router(HookRegistry):
 
         # Lifecycle hooks fire after the lock is released, so a hook can safely call the Router.
         self._dispatch_lifecycle("on_evict", evicted)
-        dispatch(compose_hooks(self.hooks), "on_load",
-                 PredictContext(states=[], questions={}, model=key, agent=agent, router=self),
-                 raise_errors=self.hooks_raise, lock=self._hooks_lock, timeout=self.hooks_timeout)
+        load_hooks = compose_hooks(self.hooks)
+        if load_hooks:
+            dispatch(load_hooks, "on_load",
+                     PredictContext(states=[], questions={}, model=key, agent=agent, router=self),
+                     raise_errors=self.hooks_raise, lock=self._hooks_lock, timeout=self.hooks_timeout)
         return agent
 
     def _build(self, key: str):
@@ -1119,7 +1177,11 @@ class Router(HookRegistry):
         return Agent(repo, **kwargs)
 
     def _touch(self, key: str):
+        if self._order and self._order[-1] == key:
+            return
         with self._lock:
+            if self._order and self._order[-1] == key:
+                return
             if key in self._order:
                 self._order.remove(key)
             self._order.append(key)
@@ -1157,8 +1219,13 @@ class Router(HookRegistry):
             return self._evict_locked()
 
     def _dispatch_lifecycle(self, event: str, names: List[str]) -> None:
+        if not names:
+            return
+        active = compose_hooks(self.hooks)
+        if not active:
+            return
         for name in names:
-            dispatch(compose_hooks(self.hooks), event,
+            dispatch(active, event,
                      PredictContext(states=[], questions={}, model=name, router=self),
                      raise_errors=self.hooks_raise, lock=self._hooks_lock, timeout=self.hooks_timeout)
 
@@ -1532,15 +1599,29 @@ class Router(HookRegistry):
         raise_errors = self.hooks_raise if hooks_raise is None else bool(hooks_raise)
         timeout = self.hooks_timeout if hooks_timeout is None else validate_timeout(hooks_timeout)
 
-        ctx = PredictContext(
-            states=[state],
-            questions=questions,
-            decision=None,
-            model=None,
-            agent=None,
-            router=self,
-            max_len=max_len,
-            head_max_len=head_max_len,
+        ctx = (
+            PredictContext(
+                states=[state],
+                questions=questions,
+                decision=None,
+                model=None,
+                agent=None,
+                router=self,
+                max_len=max_len,
+                head_max_len=head_max_len,
+            )
+            if active
+            else PredictContext(
+                states=[state],
+                questions=questions,
+                decision=None,
+                model=None,
+                agent=None,
+                router=self,
+                max_len=max_len,
+                head_max_len=head_max_len,
+                run_id="",
+            )
         )
         # Read and clear: this call owns the scan, and a hook that calls back into `predict` must
         # not inherit it. `predict_long` restores the previous value when it returns.
@@ -1571,7 +1652,11 @@ class Router(HookRegistry):
             # Keep the existing success-path timing contract: elapsed_ms starts here, after
             # route/load and immediately before the prediction start hook.
             ctx.started_at = time.perf_counter()
-            dispatch(active, "on_predict_start", ctx, raise_errors=raise_errors, lock=self._hooks_lock, timeout=timeout)
+            if active:
+                dispatch(active, "on_predict_start", ctx, raise_errors=raise_errors, lock=self._hooks_lock, timeout=timeout)
+                common_mod = sys.modules.get("laya.common")
+                if common_mod is not None:
+                    common_mod._clear_serialized_state_cache()
             if ctx.results is None:
                 skip = _SKIP_DEFAULTS.set(True)
                 try:
@@ -1635,7 +1720,7 @@ class Router(HookRegistry):
             ctx.elapsed_ms = (time.perf_counter() - ctx.started_at) * 1000.0
             try:
                 if ctx.results is not None:
-                    ctx.usage = aggregate_usage(ctx.results)
+                    ctx.usage = aggregate_usage(ctx.results) if active else None
                     apply_confidence_gate(ctx.results, mc)
             except BaseException as exc:
                 if ctx.error is None:
@@ -1973,14 +2058,28 @@ class Router(HookRegistry):
                 # context here; the grouping below already splits on those fields, so this is the
                 # only place the per-request budget can enter.
                 for i in indices:
-                    ctx = PredictContext(states=[requests[i]["state"]], questions=requests[i]["questions"],
-                                         decision=dict(decisions[i]), model=model_name, agent=agent,
-                                         router=self,
-                                         max_len=requests[i].get("max_len"),
-                                         head_max_len=requests[i].get("head_max_len"))
+                    ctx = (
+                        PredictContext(states=[requests[i]["state"]], questions=requests[i]["questions"],
+                                       decision=dict(decisions[i]), model=model_name, agent=agent,
+                                       router=self,
+                                       max_len=requests[i].get("max_len"),
+                                       head_max_len=requests[i].get("head_max_len"))
+                        if active
+                        else PredictContext(states=[requests[i]["state"]], questions=requests[i]["questions"],
+                                            decision=dict(decisions[i]), model=model_name, agent=agent,
+                                            router=self,
+                                            max_len=requests[i].get("max_len"),
+                                            head_max_len=requests[i].get("head_max_len"),
+                                            run_id="")
+                    )
                     started.append(ctx)
-                    dispatch(active, "on_predict_start", ctx, raise_errors=raise_errors,
-                             lock=self._hooks_lock, timeout=timeout)
+                    if active:
+                        dispatch(active, "on_predict_start", ctx, raise_errors=raise_errors,
+                                 lock=self._hooks_lock, timeout=timeout)
+                if active:
+                    common_mod = sys.modules.get("laya.common")
+                    if common_mod is not None:
+                        common_mod._clear_serialized_state_cache()
 
                 # Agent.predict_batch evaluates one shared question schema and token budget over
                 # many states. Preserve Router's heterogeneous-request API by splitting each
@@ -2018,10 +2117,17 @@ class Router(HookRegistry):
                             lang_key = detection.get("language")
                     # Order-sensitive at every nesting level (#166): options are positional, so two
                     # equal schemas with different key orders must not share a group.
-                    if ctx.questions is last_questions:
+                    if ctx.questions is last_questions or (
+                        last_questions is not None and _same_question_schema(ctx.questions, last_questions)
+                    ):
                         schema = last_schema
                     else:
-                        schema = _question_schema(ctx.questions)
+                        for group in question_groups:
+                            if _same_question_schema(ctx.questions, group["questions"]):
+                                schema = group["schema"]
+                                break
+                        else:
+                            schema = _question_schema(ctx.questions)
                         last_questions = ctx.questions
                         last_schema = schema
                     for group in question_groups:
@@ -2096,9 +2202,10 @@ class Router(HookRegistry):
                 # Usage is summed here, not while ending, so a malformed usage block (a cached
                 # payload's, say) fails the group like any other error instead of escaping from
                 # the end loop before a single end hook has run.
-                usages = [aggregate_usage(ctx.results) for ctx in started]
-                for ctx, usage in zip(started, usages):
-                    ctx.usage = usage
+                if active:
+                    usages = [aggregate_usage(ctx.results) for ctx in started]
+                    for ctx, usage in zip(started, usages):
+                        ctx.usage = usage
             except BaseException as exc:
                 # The caller gets this exception and no result, so every started request of the
                 # group failed with it, including a cache hit or a request whose question group
