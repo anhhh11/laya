@@ -1,0 +1,1174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Laya Playground</title>
+<style>
+:root{
+--bg:#090d14;--s1:#0f1522;--s2:#151d2e;--s3:#1c263b;--in:#080c13;--bd:#222e46;--hi:#3b82f6;
+--tx:#edf2f9;--tx2:#b6c4da;--mu:#7c8da8;--ac:#3b82f6;--ac2:#60a5fa;--ac-bg:#3b82f624;--ac-bd:#3b82f66b;
+--ok:#10b981;--ok-bg:#10b9811f;--ok-bd:#10b98161;--wn:#f59e0b;--wn-bg:#f59e0b1f;--wn-bd:#f59e0b6b;
+--er:#f43f5e;--er-bg:#f43f5e1f;--er-bd:#f43f5e6b;--vi:#a78bfa;--vi-bg:#8b5cf624;--vi-bd:#8b5cf666;
+--cbg:#070a10;--cfg:#dbeafe;--sh:0 10px 28px #0007;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif
+}
+[data-theme="light"]{
+--bg:#f3f6fb;--s1:#fff;--s2:#f8fafc;--s3:#edf2f8;--in:#fff;--bd:#dbe2ee;--hi:#2563eb;
+--tx:#0f172a;--tx2:#334155;--mu:#64748b;--ac:#2563eb;--ac2:#1d4ed8;--ac-bg:#2563eb17;--ac-bd:#2563eb52;
+--ok:#059669;--ok-bg:#0596691a;--ok-bd:#05966952;--wn:#d97706;--wn-bg:#d977061a;--wn-bd:#d9770657;
+--er:#e11d48;--er-bg:#e11d4817;--er-bd:#e11d4852;--vi:#7c3aed;--vi-bg:#7c3aed1a;--vi-bd:#7c3aed52;
+--cbg:#0f172a;--cfg:#e2e8f0;--sh:0 10px 26px #0f172a1f
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--tx);font:13px/1.42 var(--sans)}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:var(--ac2);text-decoration:none}a:hover{text-decoration:underline}
+.hide{display:none!important}.mono{font-family:var(--mono)}.mu{color:var(--mu)}.grow{flex:1;min-width:96px}
+.row,.tb,.phead,.pfoot,.sh,.lat,.pmeta,.brand,.tabs{display:flex;align-items:center}
+.row,.lat{gap:6px;flex-wrap:wrap}.between,.tb,.phead,.pfoot,.sh,.lat,.pmeta{justify-content:space-between}
+.col,.pane,.pbody,.box,.stack,.q-crit,.slot,.empty{display:flex;flex-direction:column}
+.s11{font-size:11px}.s115{font-size:11.5px}.s12{font-size:12px}.b7{font-weight:700}.h24{height:24px;padding:0 6px}.h28{height:28px}
+.spill,.seg,.btn,.pop,.bdg,.ban,.pane,.chip,.box,.lat,.raw,.twrap,.slot,.cidx,.mp,input,select,textarea,pre.code{border:1px solid var(--bd)}
+::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-thumb{background:var(--bd);border-radius:99px}
+.tb{height:48px;padding:0 14px;background:var(--s1);border-bottom:1px solid var(--bd);gap:10px;position:sticky;top:0;z-index:30}
+.brand{gap:7px;font-weight:700;font-size:14.5px;letter-spacing:-.015em;white-space:nowrap}
+.mark{width:24px;height:24px;border-radius:6px;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;font:800 11.5px/1 var(--mono);display:inline-flex;align-items:center;justify-content:center}
+.spill,.btn,.bdg,.tab,.chip{display:inline-flex;align-items:center;justify-content:center;white-space:nowrap}
+.spill{gap:6px;height:26px;padding:0 9px;border-radius:999px;background:var(--s2);font:11.5px var(--mono);color:var(--tx2);cursor:pointer;max-width:210px;overflow:hidden;text-overflow:ellipsis}
+.spill:hover,.btn:hover:not(:disabled),.chip:hover,.slot:hover{border-color:var(--hi)}
+.dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;background:var(--mu)}
+.dot.ok{background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}.dot.wn{background:var(--wn);box-shadow:0 0 0 3px var(--wn-bg)}.dot.er{background:var(--er);box-shadow:0 0 0 3px var(--er-bg)}
+.seg{display:inline-flex;background:var(--bg);border-radius:8px;padding:2px;gap:2px}
+.seg button{border:0;background:0;color:var(--mu);padding:4px 10px;border-radius:6px;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap}
+.seg button:hover{color:var(--tx)}.seg button.active{background:var(--ac);color:#fff}.seg.sm button{padding:2px 8px;font-size:11.5px}
+input,select,textarea{background:var(--in);border-radius:7px;padding:5px 8px;font-size:12.5px;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--hi)}
+.tb-sel{height:30px;padding:0 8px;max-width:205px;font:12px var(--mono)}.tb-inp{height:30px;width:146px;font:12px var(--mono)}
+.btn{gap:5px;height:30px;padding:0 11px;border-radius:7px;background:var(--s2);font-weight:600;font-size:12px;cursor:pointer}
+.btn:hover:not(:disabled){background:var(--s3)}.btn:disabled{opacity:.48;cursor:not-allowed}
+.btn-p{background:var(--ac);border-color:var(--ac);color:#fff}.btn-p:hover:not(:disabled){background:var(--ac2);border-color:var(--ac2)}
+.btn-xs{height:24px;padding:0 8px;font-size:11.5px;border-radius:6px}.btn-ic{width:30px;padding:0;position:relative}
+.btn-er:hover:not(:disabled){border-color:var(--er-bd);color:var(--er);background:var(--er-bg)}
+.kdot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--ok)}
+kbd{font:10px var(--mono);padding:1px 4px;border-radius:4px;background:#ffffff29}
+.pop-w{position:relative}.pop{position:absolute;top:calc(100% + 6px);right:0;width:255px;background:var(--s1);border-radius:10px;padding:10px;box-shadow:var(--sh);z-index:50}
+.pop label{display:block;font-weight:600;font-size:11.5px;color:var(--tx2);margin-bottom:5px}.pop input{width:100%;margin-bottom:8px;font-family:var(--mono)}
+.bdg{gap:4px;padding:1px 7px;border-radius:999px;font:600 11px/1.4 var(--mono);background:var(--s2);color:var(--mu)}
+.bdg.ok,.ban.ok,.aw.ok{color:var(--ok);border-color:var(--ok-bd);background:var(--ok-bg)}
+.bdg.wn,.ban.wn,.aw.wn{color:var(--wn);border-color:var(--wn-bd);background:var(--wn-bg)}
+.bdg.er,.ban.er{color:var(--er);border-color:var(--er-bd);background:var(--er-bg)}
+.bdg.ac,.ban.ac,.aw{color:var(--ac2);border-color:var(--ac-bd);background:var(--ac-bg)}
+.bdg.vi{color:var(--vi);border-color:var(--vi-bd);background:var(--vi-bg)}
+.ban{padding:7px 10px;border-radius:8px;font-size:12px;background:var(--s2)}
+.wb{max-width:1440px;margin:0 auto;padding:10px 14px;height:calc(100vh - 48px);min-height:580px;display:grid;grid-template-columns:minmax(395px,1.04fr) minmax(395px,.96fr);gap:12px}
+.pane{background:var(--s1);border-radius:10px;min-height:0;overflow:hidden}
+.phead,.pfoot{padding:6px 11px;background:var(--s2);gap:8px;flex-shrink:0}
+.phead{min-height:40px;border-bottom:1px solid var(--bd)}.pfoot{padding:8px 12px;border-top:1px solid var(--bd)}
+.pbody{flex:1;min-height:0;overflow-y:auto;padding:10px 12px;gap:9px}
+.chip{height:24px;padding:0 9px;border-radius:999px;background:var(--s1);color:var(--tx2);font-weight:600;font-size:11.5px;cursor:pointer}
+.chip:hover{color:var(--tx)}.chip.active{background:var(--ac-bg);border-color:var(--ac-bd);color:var(--ac2)}
+.sh{gap:8px;margin-bottom:5px}.slbl{font-weight:700;font-size:11px;text-transform:uppercase;letter-spacing:.045em;color:var(--mu)}
+textarea.code{width:100%;font:12px/1.44 var(--mono);resize:vertical}
+#stIn{min-height:70px;max-height:200px}#qJson{min-height:240px;flex:1}
+.box{background:var(--s2);border-radius:9px;padding:8px 10px;gap:6px}.stack{gap:7px}
+.q-top{display:grid;grid-template-columns:118px 74px 1fr 24px;gap:5px;align-items:center}
+.q-top input,.q-top select{height:26px;padding:2px 7px;font-size:12px}
+.q-del{width:24px;height:24px;padding:0;border-radius:5px;border:1px solid transparent;background:0;color:var(--mu);cursor:pointer;font-size:15px;line-height:1}
+.q-del:hover:not(:disabled){color:var(--er);background:var(--er-bg);border-color:var(--er-bd)}.q-del:disabled{opacity:.3;cursor:not-allowed}
+.q-crit{gap:4px;padding-left:8px;border-left:2px solid var(--bd)}
+.crow{display:grid;gap:5px;align-items:center}.crow.choice{grid-template-columns:112px 1fr 22px}.crow.score{grid-template-columns:26px 1fr 22px}
+.crow input{height:24px;padding:2px 7px;font-size:11.5px}
+.cidx{font:700 11px/22px var(--mono);color:var(--mu);text-align:center;background:var(--s1);border-radius:5px;height:24px}
+.cadd{align-self:flex-start;border:0;background:0;color:var(--ac2);font-weight:600;font-size:11.5px;padding:2px 4px;cursor:pointer}.cadd:hover{text-decoration:underline}
+.tabs{gap:3px;width:100%}
+.tab{height:30px;padding:0 8px;border-radius:7px;border:1px solid transparent;background:0;color:var(--mu);font-weight:600;font-size:12px;cursor:pointer;gap:5px}
+.tab:hover{color:var(--tx);background:var(--s3)}.tab.active{background:var(--s1);color:var(--tx);border-color:var(--bd)}
+.lat{padding:6px 10px;border-radius:8px;background:var(--s2);font:11.5px var(--mono);color:var(--tx2)}
+.aw{font:700 12.5px/1.3 var(--mono);padding:2px 9px;border-radius:6px;border:1px solid var(--ac-bd)}
+.prow{margin:3px 0}.pmeta{gap:8px;font:11.5px var(--mono);margin-bottom:2px;color:var(--tx2)}
+.pmeta.top{color:var(--tx);font-weight:700}.plbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ptrack,.pgtrack{border-radius:99px;background:var(--s3);overflow:hidden}.ptrack{height:5px}.pgtrack{height:7px}
+.pfill{height:100%;border-radius:99px;background:var(--mu);opacity:.5;transition:width .24s cubic-bezier(.22,1,.36,1)}
+.pfill.top,.pgfill{background:linear-gradient(90deg,var(--ac),var(--ok));opacity:1}.pgfill{height:100%;width:0;border-radius:99px;transition:width .14s linear}
+.metrics{display:flex;flex-wrap:wrap;gap:5px;padding-top:6px;border-top:1px solid var(--bd)}
+.mp{font:10.5px var(--mono);color:var(--mu);background:var(--s1);padding:1px 6px;border-radius:5px}.mp b{color:var(--tx)}
+details.raw{border-radius:8px;background:var(--s2);overflow:hidden}
+details.raw summary{padding:6px 10px;font-weight:600;font-size:11.5px;color:var(--mu);cursor:pointer;display:flex;align-items:center;justify-content:space-between;list-style:none}
+details.raw summary::-webkit-details-marker{display:none}
+details.raw pre,pre.code{margin:0;padding:10px;background:var(--cbg);color:var(--cfg);font:11.8px/1.46 var(--mono);overflow:auto}
+details.raw pre{max-height:220px;border-top:1px solid var(--bd);font-size:11.3px}pre.code{border-radius:8px;flex:1;min-height:240px}
+.twrap{border-radius:8px;overflow-x:auto}
+table.mtbl{width:100%;border-collapse:collapse;font-size:12px}
+.mtbl th{text-align:left;padding:6px 8px;font-weight:600;font-size:11px;color:var(--mu);background:var(--s2);border-bottom:1px solid var(--bd);white-space:nowrap}
+.mtbl td{padding:6px 8px;border-bottom:1px solid var(--bd);vertical-align:middle}.mtbl tr:last-child td{border-bottom:0}
+.mtbl tr.act td{background:var(--ac-bg)}.macts{display:flex;justify-content:flex-end;gap:4px}
+.dz{border:1.5px dashed var(--bd);border-radius:8px;padding:9px;background:var(--s1)}.dz.over{border-color:var(--hi);background:var(--ac-bg)}
+.sgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:5px;margin-top:7px}
+.slot{background:var(--s2);border-radius:7px;padding:5px 7px;cursor:pointer;gap:2px}
+.slot.ok{border-color:var(--ok-bd);background:var(--ok-bg)}.slot b{font-size:11px}
+.slot span{font:10.5px var(--mono);color:var(--mu);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty{padding:22px 14px;text-align:center;color:var(--mu);border:1px dashed var(--bd);border-radius:9px;align-items:center;gap:8px}
+.fixbar{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding-top:6px;border-top:1px dashed var(--bd)}
+.fixbar select{height:24px;padding:0 6px;font:11.5px var(--mono);flex:1;min-width:110px}
+.tr-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.tr-f{display:flex;flex-direction:column;gap:3px}.tr-f label{font:600 10.5px var(--sans);color:var(--mu);text-transform:uppercase;letter-spacing:.03em}
+.tr-f input,.tr-f select{height:26px;padding:2px 6px;font:11.5px var(--mono);width:100%}
+.pre-wrap{max-height:195px;overflow:auto;border:1px solid var(--bd);border-radius:7px}
+.pre-tbl{width:100%;border-collapse:collapse;font-size:11.5px}
+.pre-tbl th,.pre-tbl td{padding:4px 6px;border-bottom:1px solid var(--bd);text-align:left;vertical-align:middle}
+.pre-tbl th{position:sticky;top:0;background:var(--s2);color:var(--mu);font-size:10.5px;z-index:1}
+.pre-tbl tr.rev td{background:var(--wn-bg)}.pre-tbl select{height:22px;padding:0 4px;font:11px var(--mono);max-width:120px}
+.pre-st{max-width:185px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.skill-box{background:linear-gradient(135deg,var(--ac-bg),var(--vi-bg));border-color:var(--ac-bd)}
+.mp.click{cursor:pointer}.mp.click:hover{border-color:var(--hi);color:var(--tx)}
+.ab-tbl{width:100%;border-collapse:collapse;font:11.5px var(--mono)}.ab-tbl th,.ab-tbl td{padding:4px 6px;border-bottom:1px solid var(--bd);text-align:left}.ab-tbl tr:last-child td{border-bottom:0}
+@media(max-width:960px){.tb{height:auto;padding:8px 12px;flex-wrap:wrap}.wb{height:auto;min-height:0;grid-template-columns:1fr;padding:10px 10px 24px}.pane,.pbody{overflow:visible}.q-top{grid-template-columns:1fr 74px 24px}.q-top .q-inst{grid-column:1/-1}.tr-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<header class="tb">
+<div class="row">
+<div class="brand"><span class="mark">L1</span><span>Laya</span></div>
+<button id="hPill" class="spill" type="button" onclick="refreshHealth()" title="Refresh /health"><span id="hDot" class="dot"></span><span id="hTxt">connecting...</span></button>
+</div>
+<div class="seg" aria-label="Execution mode">
+<button id="mSrv" class="active" type="button" onclick="setMode('server')">Server</button>
+<button id="mBrw" type="button" onclick="setMode('browser')">Browser WebGPU</button>
+</div>
+<div class="row">
+<select id="mSel" class="tb-sel" title="Model / LoRA" onchange="onModelChange()"><option value="multilingual" selected>multilingual · loaded</option><option value="">auto · router</option><option value="english">english · lazy</option><option value="typed-decisions">typed-decisions · lazy</option><option value="__custom__">Custom / base:lora...</option></select>
+<input id="mCus" class="tb-inp hide" type="text" placeholder="multilingual:adapter" oninput="onCustomModelInput()">
+<select id="bTopAdp" class="tb-sel hide" title="Browser LoRA" onchange="syncAdp(this.value)"><option value="">base weights (local)</option></select>
+<div class="pop-w">
+<button id="kBtn" class="btn btn-ic" type="button" onclick="toggleKeyPop(event)" title="Bearer API Key (LAYA_API_KEY)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></svg><span id="kDot" class="kdot hide"></span></button>
+<div id="kPop" class="pop hide" onclick="event.stopPropagation()">
+<label for="apiK">Bearer Token (`LAYA_API_KEY`)</label>
+<input id="apiK" type="password" placeholder="Optional · tab memory only" oninput="onKeyInput()">
+<div class="row between"><span class="mu s11">Memory only</span><div class="row"><button class="btn btn-xs" type="button" onclick="setApiKey('')">Clear</button><button class="btn btn-p btn-xs" type="button" onclick="applyApiKey()">Apply</button></div></div>
+</div>
+</div>
+<button class="btn btn-ic" type="button" onclick="toggleTheme()" title="Toggle Dark / Light theme"><svg id="icSun" class="hide" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4"/></svg><svg id="icMoon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+</div>
+</header>
+
+<main class="wb">
+<section class="pane">
+<div class="phead">
+<div class="row"><button class="chip active" type="button" data-p="vn_support" onclick="loadPreset('vn_support')">VN Support</button><button class="chip" type="button" data-p="en_triage" onclick="loadPreset('en_triage')">EN Triage</button><button class="chip" type="button" data-p="fraud_gate" onclick="loadPreset('fraud_gate')">Fraud Gate</button><button class="chip" type="button" data-p="custom" onclick="loadPreset('custom')">Custom</button></div>
+<span id="mBdg" class="bdg">POST /v1/systemone</span>
+</div>
+<div class="pbody">
+<div>
+<div class="sh"><span class="slbl">State</span><div class="row"><span id="stBdg" class="bdg">Text</span><span id="stLen" class="mono mu s11">0 chars</span></div></div>
+<textarea id="stIn" class="code" rows="3" placeholder="Paste customer text or JSON object..." oninput="onStateInput()"></textarea>
+</div>
+<div class="col" style="flex:1;min-height:0">
+<div class="sh">
+<div class="row"><span id="qHdr" class="slbl">Questions (0)</span><div class="seg sm"><button id="qTB" class="active" type="button" onclick="setQView('builder')">Builder</button><button id="qTJ" type="button" onclick="setQView('json')">JSON</button></div><span id="qErr" class="bdg er hide">Invalid JSON</span></div>
+<div id="qAdds" class="row"><button class="btn btn-xs" type="button" onclick="addQ('choice')">+ Choice</button><button class="btn btn-xs" type="button" onclick="addQ('score')">+ Score</button><button class="btn btn-xs" type="button" onclick="addQ('noul')">+ Yes/No</button></div>
+</div>
+<div id="qBld" class="stack"></div>
+<div id="qJW" class="col hide" style="flex:1"><textarea id="qJson" class="code" spellcheck="false" oninput="onQJsonInput()"></textarea></div>
+</div>
+</div>
+<div class="pfoot">
+<div class="row"><label for="minC" class="mono mu s115">min_conf</label><input id="minC" type="number" min="0" max="0.99" step="0.05" placeholder="off" class="mono" style="width:72px;height:30px" title="Abstention threshold (0..0.99)" oninput="updateSnippets()"></div>
+<div class="row"><button id="abBtn" class="btn hide" type="button" onclick="runAbCompare()" title="Side-by-side base vs base:lora">A/B</button><button id="rtBtn" class="btn" type="button" onclick="runRoute()" title="POST /v1/route">Route</button><button id="runBtn" class="btn btn-p" type="button" onclick="runPredict()"><span id="runTxt">Run</span><kbd>Ctrl+↵</kbd></button></div>
+</div>
+</section>
+
+<section class="pane">
+<div class="phead" style="padding:5px 8px">
+<div class="tabs"><button class="tab active" type="button" data-rt="results" onclick="setRTab('results')">Results</button><button class="tab" type="button" data-rt="train" onclick="setRTab('train')">Train <span id="fbCnt" class="bdg hide">0</span></button><button class="tab" type="button" data-rt="models" onclick="setRTab('models')">Models <span id="mCnt" class="bdg">—</span></button><button class="tab" type="button" data-rt="browser" onclick="setRTab('browser')"><span id="bDot" class="dot"></span>Browser &amp; SDK</button><button class="tab" type="button" data-rt="code" onclick="setRTab('code')">Code</button></div>
+</div>
+
+<div id="rt-results" class="pbody">
+<div id="latStrip" class="lat hide"><span id="latTxt">—</span><div class="row"><button id="resFbBtn" class="bdg ac hide" type="button" style="cursor:pointer" onclick="useSavedFeedback(true)" title="Use saved feedback in Train tab"></button><span id="useTxt" class="mu"></span></div></div>
+<div id="errBan" class="ban er hide"></div>
+<div id="absBan" class="ban wn hide"></div>
+<div id="rtBan" class="ban ac hide"></div>
+<div id="abBox" class="box hide"></div>
+<div id="ansBox" class="stack"><div class="empty"><div class="b7" style="color:var(--tx2)">Calibrated System-1 Decisions</div><div class="s12">Click <b>Run</b> or press <kbd style="background:var(--s3);color:var(--tx)">Ctrl+Enter</kbd> to evaluate probabilities, confidence, and abstention.</div><button class="btn btn-p btn-xs" type="button" onclick="runPredict()">Run Now</button></div></div>
+<details id="rawW" class="raw hide"><summary><span>Raw JSON</span><button id="cpRaw" class="btn btn-xs" type="button" onclick="copyRaw(event)">Copy</button></summary><pre id="rawPre"></pre></details>
+</div>
+
+<div id="rt-train" class="pbody hide">
+<div class="box">
+<div class="row between">
+<span class="slbl">Dataset &amp; Templates</span>
+<div class="row">
+<button class="btn btn-xs" type="button" onclick="exportTemplate('csv')" title="Download UTF-8 BOM Excel CSV template">Export CSV (Excel)</button>
+<button class="btn btn-xs" type="button" onclick="exportTemplate('jsonl')" title="Download JSONL template">Export JSONL</button>
+<button id="useFbBtn" class="btn btn-xs" type="button" onclick="useSavedFeedback(false)">Use Feedback (0)</button>
+</div>
+</div>
+<div id="trDz" class="dz">
+<div class="row between">
+<span id="trDataInfo" class="mu s115">Drop labeled <span class="mono">.csv</span> / <span class="mono">.jsonl</span>, or pre-label unlabeled states:</span>
+<div class="row">
+<button class="btn btn-xs" type="button" onclick="$('trFile').click()">Import CSV/JSONL</button>
+<button id="preBtn" class="btn btn-xs" type="button" onclick="$('preFile').click()" title="Score unlabeled CSV/TXT with Laya and review low-confidence rows first">Pre-Label CSV</button>
+<button id="trClrBtn" class="btn btn-er btn-xs hide" type="button" onclick="clearTrainData()">Clear</button>
+<input id="trFile" type="file" accept=".csv,.jsonl,.json,.txt" class="hide" onchange="ingestTrainFile(this.files[0]);this.value=''">
+<input id="preFile" type="file" accept=".csv,.txt,.jsonl" class="hide" onchange="runPrelabelFile(this.files[0]);this.value=''">
+</div>
+</div>
+<div id="trBal" class="row hide" style="margin-top:6px"></div>
+<div id="trDataErr" class="ban er hide" style="margin-top:6px"></div>
+</div>
+<div id="preWrap" class="col hide" style="gap:6px">
+<div class="row between">
+<span id="preSum" class="mono s115"></span>
+<div class="row">
+<button class="btn btn-p btn-xs" type="button" onclick="applyPrelabelToTrain()">Use for Training</button>
+<button class="btn btn-xs" type="button" onclick="downloadPrelabelCsv()">Download CSV</button>
+<button class="btn btn-xs" type="button" onclick="hide('preWrap',true)">×</button>
+</div>
+</div>
+<div class="pre-wrap"><table class="pre-tbl"><thead id="preHead"></thead><tbody id="preBody"></tbody></table></div>
+</div>
+</div>
+
+<div class="box">
+<div class="sh" style="margin:0"><span class="slbl">Train LoRA / Calibration / Fine-Tune</span><span class="mu mono s11">POST /v1/admin/train</span></div>
+<div class="tr-grid">
+<div class="tr-f"><label for="trBase">Base</label><select id="trBase"><option value="multilingual">multilingual</option><option value="english">english</option><option value="typed-decisions">typed-decisions</option></select></div>
+<div class="tr-f"><label for="trAdp">Adapter Name</label><input id="trAdp" type="text" value="vi-support" placeholder="vi-support"></div>
+<div class="tr-f"><label for="trMode">Mode</label><select id="trMode"><option value="lora+calibrate">lora+calibrate</option><option value="lora">lora</option><option value="calibrate">calibrate</option><option value="finetune">finetune</option></select></div>
+<div class="tr-f"><label for="trDev">Device</label><select id="trDev"><option value="auto">auto</option><option value="cuda:0">cuda:0</option><option value="cuda:1">cuda:1</option><option value="cpu">cpu</option></select></div>
+</div>
+<div class="row between">
+<div class="row">
+<label class="row s115 mu">Rank <select id="trRank" class="mono h24 s115"><option value="8">8</option><option value="16">16</option><option value="4">4</option></select></label>
+<label class="row s115 mu">Epochs <input id="trEp" type="number" min="1" max="30" value="3" class="mono h24 s115" style="width:52px"></label>
+<label class="row s115 mu">Lang <input id="trLang" type="text" value="vi" placeholder="vi" class="mono h24 s115" style="width:46px"></label>
+<label class="row s115" style="cursor:pointer"><input id="trRel" type="checkbox" checked> Auto Hot-Reload</label>
+</div>
+<button id="trStartBtn" class="btn btn-p btn-xs h28" type="button" onclick="startTraining()">Start Training</button>
+</div>
+<div id="trFb" class="ban hide"></div>
+</div>
+
+<div id="trJobCard" class="box">
+<div class="row between">
+<div class="row"><span class="slbl">Job Progress</span><span id="trJobSt" class="bdg">Idle</span><select id="trJobSel" class="mono h24 s115 hide" onchange="selectJob(this.value)"></select></div>
+<button class="btn btn-xs" type="button" onclick="refreshJobs()">Refresh</button>
+</div>
+<div id="trPgW" class="col hide" style="gap:4px">
+<div class="row between mono s11"><span id="trPgL" class="mu">Queued...</span><span id="trPgP">0%</span></div>
+<div class="pgtrack"><div id="trPgF" class="pgfill"></div></div>
+</div>
+<div id="trMetrics" class="row hide"></div>
+<div id="trJobErr" class="ban er hide"></div>
+</div>
+</div>
+
+<div id="rt-models" class="pbody hide">
+<div class="row between">
+<span id="mPol" class="mono mu s115">Querying /v1/admin/models...</span>
+<div class="row"><select id="mDev" class="mono h24 s115"><option value="">dev: auto</option><option value="cuda">cuda</option><option value="webgpu">webgpu</option><option value="cpu">cpu</option><option value="hybrid">hybrid</option></select><select id="mQnt" class="mono h24 s115"><option value="">quant: auto</option><option value="fp16">fp16</option><option value="q8_0">q8_0</option><option value="w8a16">w8a16</option><option value="q4_0">q4_0</option></select><button class="btn btn-xs" type="button" onclick="refreshAdmin()">Refresh</button><button class="btn btn-xs" type="button" onclick="admReload(null,this)">Hot-Reload All</button></div>
+</div>
+<div id="mFb" class="ban hide"></div>
+<div class="twrap"><table class="mtbl"><thead><tr><th>Model / LoRA</th><th>Status</th><th>Dev / Quant</th><th>Mem</th><th style="text-align:right">Actions</th></tr></thead><tbody id="mBody"><tr><td colspan="5" class="mu" style="text-align:center;padding:12px">Loading...</td></tr></tbody></table></div>
+<div class="row"><input id="mSpec" class="grow mono h28 s12" type="text" placeholder="Custom spec (e.g. multilingual:vi-support)"><button class="btn btn-p btn-xs" type="button" onclick="admSpec(1,this)">Load Spec</button><button class="btn btn-xs" type="button" onclick="admSpec(0,this)">Unload</button></div>
+</div>
+
+<div id="rt-browser" class="pbody hide">
+<div class="box">
+<div class="row between"><div class="row"><span id="wBdg" class="bdg">Probing WebGPU...</span><span id="eBdg" class="bdg wn">Not Loaded</span></div><select id="pGpu" class="mono h24 s115"><option value="true">WebGPU + CPU fallback</option><option value="false">Force WASM CPU</option></select></div>
+<div id="bMsg" class="mu s12">Runs <span class="mono">laya-webgpu.wasm</span> on-device via WebGPU WGSL shaders + WASM CPU fallback.</div>
+<div id="bAdpRow" class="row hide"><label for="bAdp" class="mu s115">Active LoRA:</label><select id="bAdp" class="grow mono h24 s115" onchange="syncAdp(this.value)"><option value="">(none — base weights)</option></select></div>
+</div>
+<div class="box">
+<div class="sh" style="margin:0"><span class="slbl">Load from Server</span><span class="mu mono s11">/sdk/models/{name}/*</span></div>
+<div class="row"><select id="sdkM" class="grow mono h28 s12" onchange="onSdkChange()"><option value="multilingual">multilingual</option><option value="english">english</option><option value="typed-decisions">typed-decisions</option></select><select id="sdkQ" class="mono h28 s12" onchange="onSdkChange()"><option value="q8_0">Q8_0</option><option value="q4_0">Q4_0</option></select><button id="ldSrv" class="btn btn-p btn-xs h28" type="button" onclick="loadFromServer()">Load from Server</button><button id="cnBtn" class="btn btn-er btn-xs h28 hide" type="button" onclick="fetchCtrl?.abort()">Cancel</button></div>
+<div id="pgW" class="col hide" style="gap:4px"><div class="row between mono s11"><span id="pgL" class="mu">Preparing...</span><span id="pgP">0%</span></div><div class="pgtrack"><div id="pgF" class="pgfill"></div></div></div>
+</div>
+<div class="box">
+<div class="sh" style="margin:0"><span class="slbl">Drop Local Files (Offline)</span><button id="ldLoc" class="btn btn-p btn-xs" type="button" onclick="loadFromLocal()">Initialize Engine</button></div>
+<div id="dz" class="dz">
+<div class="row between"><span class="mu s115">Drop <span class="mono">.layaq/.safetensors</span>, <span class="mono">tokenizer.json</span>, configs &amp; LoRA:</span><button class="btn btn-xs" type="button" onclick="$('mFile').click()">Pick Files</button><input id="mFile" type="file" multiple class="hide" onchange="ingestFiles(this.files);this.value=''"></div>
+<div id="sGrid" class="sgrid"></div>
+</div>
+</div>
+<div class="box skill-box">
+<div class="row between">
+<div><div class="b7 s12">Export Agent Skill Bundle</div><div class="mu s115">Works with Antigravity, Claude Code, Cursor &amp; Codex (SKILL.md + clients + MCP).</div></div>
+<a id="skillZipLink" class="btn btn-p btn-xs h28" href="/sdk/laya-skill.zip" download="laya-skill.zip">Export Agent Skill (.zip)</a>
+</div>
+</div>
+<div class="box"><div class="sh" style="margin:0"><span class="slbl">SDK &amp; Model Pack Downloads</span><span id="dlTag" class="bdg ac">multilingual</span></div><div id="dlLinks" class="row"></div></div>
+</div>
+
+<div id="rt-code" class="pbody hide">
+<div class="row between"><div class="seg sm"><button class="active" type="button" data-ct="js" onclick="setCTab('js')">Browser WebGPU</button><button type="button" data-ct="curl" onclick="setCTab('curl')">curl</button><button type="button" data-ct="python" onclick="setCTab('python')">Python</button><button type="button" data-ct="rust" onclick="setCTab('rust')">Rust</button><button type="button" data-ct="mcp" onclick="setCTab('mcp')">MCP</button></div><button id="cpCode" class="btn btn-xs" type="button" onclick="copyCode()">Copy</button></div>
+<pre id="codePre" class="code"></pre>
+</div>
+</section>
+</main>
+
+<script>
+"use strict";
+const PRESETS = {
+  vn_support: {
+    state: "Khách hàng nhắn: Tài khoản doanh nghiệp vừa bị trừ tiền 2 lần (980.000đ) nhưng vẫn báo chưa thanh toán và khóa quyền truy cập 12 nhân viên. Không xử lý hôm nay bên mình sẽ hủy gói!",
+    questions: {
+      bo_phan: { type: "choice", instructions: "Chuyển yêu cầu cho bộ phận nào?", criteria: { thanh_toan: "Hoàn tiền, hóa đơn, gói cước", ky_thuat: "Lỗi phần mềm, API, máy chủ", tu_van: "Mua mới và báo giá" } },
+      muc_do_khan: { type: "score", instructions: "Mức độ khẩn cấp?", criteria: ["thông thường", "phản hồi trong ngày", "khóa nhiều nhân sự, dọa hủy gói"] },
+      bi_khoa_quyen: { type: "noul", instructions: "Khách hàng bị khóa quyền truy cập sau khi đã thanh toán." }
+    }
+  },
+  en_triage: {
+    state: "Customer says: I was billed twice on Visa 4421 for Pro ($49) this morning, and our team workspace is locked out. Refund today or we cancel all 18 seats.",
+    questions: {
+      department: { type: "choice", instructions: "Which team owns this ticket first?", criteria: { billing: "Duplicate charges, refunds, invoices", technical: "Bugs, crashes, API errors", sales: "Quotes and seat expansions" } },
+      urgency: { type: "score", instructions: "Urgency for human response?", criteria: ["routine", "within 24h", "account impact today", "lockout + churn threat"] },
+      workspace_locked: { type: "noul", instructions: "The team workspace is locked out despite being billed." }
+    }
+  },
+  fraud_gate: {
+    state: JSON.stringify({ amount_usd: 2840, account_age_days: 3, card_country: "US", ip_country: "NG", tx_last_10m: 5, new_device: true, three_ds_status: "failed" }, null, 2),
+    questions: {
+      decision: { type: "choice", instructions: "Payment risk gate action?", criteria: { approve: "Low-risk verified checkout", step_up_3ds: "Moderate mismatch needing 3DS", block_review: "High velocity, failed 3DS, geo anomaly" } },
+      fraud_risk: { type: "score", instructions: "Transaction fraud severity?", criteria: ["clean", "minor anomaly", "suspicious", "severe multi-signal fraud"] },
+      velocity_anomaly: { type: "noul", instructions: "Abnormal short-window velocity on a new account." }
+    }
+  },
+  custom: { state: "", questions: { category: { type: "choice", instructions: "Classify into the best label.", criteria: { option_a: "First label", option_b: "Second label" } } } }
+};
+const SLOTS = [["weights","Weights *",".layaq / .safetensors",".safetensors,.layaq,.bin"],["tokenizer","Tokenizer *","tokenizer.json",".json"],["config","Config","auto-detect",".json"],["agentConfig","Agent Cfg","defaults",".json"],["lora","LoRA","optional",".safetensors,.bin"]];
+let mode = "server", rtab = "results", ctab = "js", qview = "builder", qModel = [], lastRaw = null, sdkMod = null, bEng = null, fetchCtrl = null;
+let lastRun = null, fbCount = 0, preState = null, jobsList = [], activeJobId = null, jobTimer = null;
+const trData = { kind: null, text: "", datasetName: "", rows: 0, name: "" };
+const files = { weights: null, tokenizer: null, config: null, agentConfig: null, pendingLora: null };
+const $ = (id) => document.getElementById(id);
+const hide = (id, on = true) => $(id).classList.toggle("hide", on);
+const setBdg = (id, cls, txt) => { const x = $(id); x.className = cls ? `bdg ${cls}` : "bdg"; x.textContent = txt; };
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmt = (v, d = 3) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(d) : "—");
+const fmtB = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MiB` : n >= 1024 ? `${(n / 1024).toFixed(0)} KiB` : `${n | 0} B`);
+const jevConf = (v) => { if (!v?.length) return null; if (v.length === 1) return 1; const s = [...v].sort((a, b) => b - a); return Math.max(0, Math.min(1, s[0] - s[1])); };
+
+function el(tag, a = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(a)) {
+    if (v == null || v === false) continue;
+    if (k === "cls") n.className = v; else if (k === "style") n.style.cssText = v;
+    else if (k.startsWith("on")) n[k] = v; else if (k.startsWith("data-")) n.setAttribute(k, v);
+    else if (k in n) n[k] = v; else n.setAttribute(k, v);
+  }
+  for (const c of kids) if (c != null) n.append(typeof c === "string" ? document.createTextNode(c) : c);
+  return n;
+}
+const mkBtn = (cls, txt, onclick, ex = {}) => el("button", { type: "button", cls, onclick, ...ex }, txt);
+const mkInp = (value, placeholder, oninput, cls = "") => el("input", { type: "text", cls, value, placeholder, oninput });
+
+function applyTheme(t) { const l = t === "light"; document.documentElement.setAttribute("data-theme", l ? "light" : "dark"); hide("icSun", !l); hide("icMoon", l); try { localStorage.setItem("laya_theme", l ? "light" : "dark"); } catch (_) {} }
+function toggleTheme() { applyTheme(document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light"); }
+function toggleKeyPop(e) { e?.stopPropagation(); const p = $("kPop"); p.classList.toggle("hide"); if (!p.classList.contains("hide")) $("apiK").focus(); }
+function onKeyInput() { hide("kDot", !$("apiK").value.trim()); updateSnippets(); }
+function setApiKey(v) { $("apiK").value = v; applyApiKey(); }
+function applyApiKey() { hide("kPop", true); onKeyInput(); refreshHealth(); }
+function authHeaders(json = false) { const h = json ? { "Content-Type": "application/json" } : {}, k = $("apiK").value.trim(); if (k) h.Authorization = `Bearer ${k}`; return h; }
+
+function setMode(m) {
+  mode = m; $("mSrv").classList.toggle("active", m === "server"); $("mBrw").classList.toggle("active", m === "browser");
+  hide("rtBtn", m !== "server"); hide("mSel", m !== "server"); hide("bTopAdp", m !== "browser");
+  hide("mCus", m !== "server" || $("mSel").value !== "__custom__");
+  $("mBdg").textContent = m === "server" ? "POST /v1/systemone" : "WebGPU / WASM Local";
+  syncAbBtn();
+  if (m === "browser" && !bEng && rtab === "results") setRTab("browser");
+  updateSnippets();
+}
+function setRTab(t) {
+  rtab = t; document.querySelectorAll("[data-rt]").forEach((b) => b.classList.toggle("active", b.dataset.rt === t));
+  ["results", "train", "models", "browser", "code"].forEach((k) => hide(`rt-${k}`, k !== t));
+  if (t === "models") refreshAdmin();
+  if (t === "train") { refreshFeedback(); refreshJobs(); }
+  if (t === "code") updateSnippets();
+}
+const selModel = () => ($("mSel").value === "__custom__" ? $("mCus").value.trim() : $("mSel").value);
+function syncAbBtn() { const m = selModel(); hide("abBtn", mode !== "server" || !m.includes(":")); }
+function onCustomModelInput() { syncAbBtn(); updateSnippets(); }
+function onModelChange() { const c = $("mSel").value === "__custom__"; hide("mCus", mode !== "server" || !c); if (c) $("mCus").focus(); syncAbBtn(); hiModelRow(); updateSnippets(); }
+function pickModel(n) { const s = $("mSel"); if ([...s.options].some((o) => o.value === n)) s.value = n; else { s.value = "__custom__"; $("mCus").value = n; } onModelChange(); }
+function syncAdp(v) { $("bAdp").value = v; $("bTopAdp").value = v; updateSnippets(); }
+
+function detectState() {
+  const raw = $("stIn").value, t = raw.trim();
+  if ((t[0] === "{" && t.endsWith("}")) || (t[0] === "[" && t.endsWith("]"))) { try { return { val: JSON.parse(t), isJson: true }; } catch (_) {} }
+  return { val: raw, isJson: false };
+}
+function onStateInput() { const { isJson } = detectState(); setBdg("stBdg", isJson ? "vi" : "", isJson ? "JSON" : "Text"); $("stLen").textContent = `${$("stIn").value.length} chars`; updateSnippets(); }
+
+function objToQ(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return [];
+  return Object.entries(obj).filter(([, d]) => d && typeof d === "object").map(([id, d]) => {
+    const type = d.type === "score" ? "score" : d.type === "noul" ? "noul" : "choice";
+    const extra = Object.fromEntries(Object.entries(d).filter(([k]) => !["type", "instructions", "criteria"].includes(k)));
+    if (type === "noul" && d.criteria !== undefined) extra.criteria = d.criteria;
+    return {
+      id, type, instructions: String(d.instructions ?? ""), extra,
+      options: type !== "choice" ? [] : Array.isArray(d.criteria) ? d.criteria.map((c) => ({ key: String(c), desc: "" })) : d.criteria && typeof d.criteria === "object" ? Object.entries(d.criteria).map(([k, v]) => ({ key: k, desc: String(v ?? "") })) : [{ key: "option_a", desc: "" }, { key: "option_b", desc: "" }],
+      levels: type !== "score" ? [] : Array.isArray(d.criteria) ? d.criteria.map((c) => String(c ?? "")) : d.criteria && typeof d.criteria === "object" ? Object.entries(d.criteria).sort((a, b) => Number(a[0]) - Number(b[0])).map(([, v]) => String(v ?? "")) : ["low", "medium", "high"]
+    };
+  });
+}
+function qToObj(list) {
+  const out = {}, used = new Set();
+  list.forEach((q, i) => {
+    let id = (q.id || "").trim() || `q_${i + 1}`; while (used.has(id)) id += `_${i + 1}`; used.add(id);
+    const def = { ...q.extra, type: q.type, instructions: q.instructions || "" };
+    if (q.type === "choice") {
+      const opts = q.options.filter((o) => (o.key || "").trim() || (o.desc || "").trim());
+      def.criteria = opts.some((o) => (o.desc || "").trim()) ? Object.fromEntries(opts.map((o, j) => { const k = (o.key || "").trim() || `opt_${j + 1}`; return [k, (o.desc || "").trim() || k]; })) : opts.map((o, j) => (o.key || "").trim() || `opt_${j + 1}`);
+    } else if (q.type === "score") def.criteria = q.levels.map((l, j) => (l || "").trim() || `level ${j}`);
+    out[id] = def;
+  });
+  return out;
+}
+function syncQ() { $("qJson").value = JSON.stringify(qToObj(qModel), null, 2); hide("qErr", true); $("qHdr").textContent = `Questions (${qModel.length})`; updateSnippets(); }
+
+function renderQ() {
+  const root = $("qBld"); root.innerHTML = ""; $("qHdr").textContent = `Questions (${qModel.length})`;
+  if (!qModel.length) { root.innerHTML = '<div class="empty" style="padding:14px">Add a <b>Choice</b>, <b>Score</b>, or <b>Yes/No</b> question above.</div>'; return; }
+  qModel.forEach((q, qi) => {
+    const sel = el("select", { cls: "mono s115 b7", onchange: (e) => {
+      q.type = e.target.value;
+      if (q.type === "choice" && !q.options.length) q.options = [{ key: "option_a", desc: "" }, { key: "option_b", desc: "" }];
+      if (q.type === "score" && !q.levels.length) q.levels = ["low", "medium", "high"];
+      renderQ(); syncQ();
+    } }, ...["choice", "score", "noul"].map((t) => el("option", { value: t, selected: q.type === t }, t)));
+    const card = el("div", { cls: "box" }, el("div", { cls: "q-top" },
+      mkInp(q.id, "id", (e) => { q.id = e.target.value; syncQ(); }, "mono b7"), sel,
+      mkInp(q.instructions, q.type === "noul" ? "True/False statement..." : "Instructions...", (e) => { q.instructions = e.target.value; syncQ(); }, "q-inst"),
+      mkBtn("q-del", "×", () => { qModel.splice(qi, 1); renderQ(); syncQ(); }, { title: "Remove" })
+    ));
+    if (q.type === "choice") card.append(el("div", { cls: "q-crit" },
+      ...q.options.map((o, oi) => el("div", { cls: "crow choice" },
+        mkInp(o.key, "label", (e) => { o.key = e.target.value; syncQ(); }, "mono"),
+        mkInp(o.desc, "description (optional)", (e) => { o.desc = e.target.value; syncQ(); }),
+        mkBtn("q-del", "×", () => { q.options.splice(oi, 1); renderQ(); syncQ(); }, { disabled: q.options.length <= 2 })
+      )),
+      mkBtn("cadd", "+ Option", () => { q.options.push({ key: `opt_${q.options.length + 1}`, desc: "" }); renderQ(); syncQ(); })
+    ));
+    else if (q.type === "score") card.append(el("div", { cls: "q-crit" },
+      ...q.levels.map((lv, li) => el("div", { cls: "crow score" },
+        el("span", { cls: "cidx" }, String(li)), mkInp(lv, `level ${li}`, (e) => { q.levels[li] = e.target.value; syncQ(); }),
+        mkBtn("q-del", "×", () => { q.levels.splice(li, 1); renderQ(); syncQ(); }, { disabled: q.levels.length <= 2 })
+      )),
+      mkBtn("cadd", "+ Level", () => { q.levels.push(`level ${q.levels.length}`); renderQ(); syncQ(); })
+    ));
+    root.append(card);
+  });
+}
+function addQ(t) {
+  qModel.push({ id: `${t}_${qModel.length + 1}`, type: t, instructions: "", options: t === "choice" ? [{ key: "option_a", desc: "" }, { key: "option_b", desc: "" }] : [], levels: t === "score" ? ["low", "medium", "high"] : [], extra: {} });
+  if (qview !== "builder") setQView("builder");
+  renderQ(); syncQ(); const x = $("qBld").lastElementChild?.querySelector("input"); if (x) { x.focus(); x.select(); }
+}
+function setQView(v) {
+  if (v === "builder" && qview === "json") { try { qModel = objToQ(JSON.parse($("qJson").value)); hide("qErr", true); renderQ(); } catch (_) { hide("qErr", false); return; } }
+  else if (v === "json") syncQ();
+  qview = v; $("qTB").classList.toggle("active", v === "builder"); $("qTJ").classList.toggle("active", v === "json");
+  hide("qBld", v !== "builder"); hide("qAdds", v !== "builder"); hide("qJW", v !== "json");
+}
+function onQJsonInput() { try { const p = JSON.parse($("qJson").value); if (!p || typeof p !== "object" || Array.isArray(p)) throw 0; qModel = objToQ(p); hide("qErr", true); $("qHdr").textContent = `Questions (${qModel.length})`; updateSnippets(); } catch (_) { hide("qErr", false); } }
+function parseInput() { const { val: stateVal } = detectState(), q = qview === "json" ? JSON.parse($("qJson").value) : qToObj(qModel); if (!q || typeof q !== "object" || Array.isArray(q) || !Object.keys(q).length) throw new Error("Add at least one valid question."); return { stateVal, questionsVal: q }; }
+function loadPreset(name) { const p = PRESETS[name]; if (!p) return; document.querySelectorAll(".chip[data-p]").forEach((c) => c.classList.toggle("active", c.dataset.p === name)); $("stIn").value = p.state; qModel = objToQ(p.questions); renderQ(); syncQ(); onStateInput(); if (name === "custom") $("stIn").focus(); }
+
+async function refreshHealth() {
+  try {
+    const r = await fetch("/health", { headers: authHeaders() }); if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d = await r.json(); $("hDot").className = "dot ok"; $("hTxt").textContent = d.device || "ready";
+    $("hPill").title = `OK · ${d.device || "ready"} · loaded: ${(d.loaded || []).join(", ") || "lazy"}`; refreshAdmin(); refreshFeedback();
+  } catch (e) { $("hDot").className = "dot wn"; $("hTxt").textContent = "offline"; $("hPill").title = `Offline (${e.message || e})`; }
+}
+const normModels = (p) => Array.isArray(p) ? p : p && typeof p === "object" ? [...(p.models || p.items || p.checkpoints || []), ...(p.loras || p.adapters || [])] : [];
+function syncDropdowns(list) {
+  const sel = $("mSel"), prev = sel.value, sdk = $("sdkM"), prevSdk = sdk.value || "multilingual", trB = $("trBase"), prevTr = trB.value || "multilingual", map = new Map(), ckpts = [];
+  for (const it of list) {
+    const n = it.name || it.id || it.model; if (!n) continue;
+    const loaded = String(it.status || "").toLowerCase() === "loaded" || it.loaded === true, kind = it.kind || it.type || (String(n).includes(":") ? "lora" : "checkpoint");
+    map.set(n, { loaded, kind }); if (kind !== "lora" && kind !== "lora_raw") ckpts.push(n);
+  }
+  sel.innerHTML = "";
+  for (const n of ["multilingual", ...[...map.keys()].filter((x) => x !== "multilingual" && map.get(x).kind !== "lora_raw")]) {
+    const m = map.get(n); sel.append(el("option", { value: n }, `${n} · ${m ? (m.loaded ? "loaded" : "lazy") : "default"}${m?.kind === "lora" ? " · lora" : ""}`));
+    if (n === "multilingual") sel.append(el("option", { value: "" }, "auto · router"));
+  }
+  sel.append(el("option", { value: "__custom__" }, "Custom / base:lora..."));
+  sel.value = [...sel.options].some((o) => o.value === prev) ? prev : "multilingual";
+  syncAbBtn();
+  if (ckpts.length) {
+    const ord = ckpts.includes("multilingual") ? ["multilingual", ...ckpts.filter((x) => x !== "multilingual")] : ckpts;
+    for (const [s, p] of [[sdk, prevSdk], [trB, prevTr]]) { s.innerHTML = ""; ord.forEach((n) => s.append(el("option", { value: n }, n))); s.value = ord.includes(p) ? p : ord[0]; }
+    onSdkChange();
+  }
+}
+function hiModelRow() { const c = selModel(); document.querySelectorAll("#mBody tr[data-m]").forEach((tr) => tr.classList.toggle("act", tr.dataset.m === c)); }
+function mgrMsg(txt, cls = "") { const b = $("mFb"); if (!txt) { hide("mFb", true); return; } b.className = `ban ${cls}`; b.textContent = txt; hide("mFb", false); }
+
+async function refreshAdmin() {
+  const tb = $("mBody"), pol = $("mPol");
+  try {
+    const r = await fetch("/v1/admin/models", { headers: authHeaders() });
+    if (r.status === 401 || r.status === 403) { setBdg("mCnt", "wn", "auth"); pol.textContent = "Enter Bearer key in top bar."; tb.innerHTML = '<tr><td colspan="5" class="mu" style="text-align:center;padding:10px">Auth required</td></tr>'; return; }
+    if (r.status === 404) { setBdg("mCnt", "", "—"); pol.textContent = "/v1/admin/models unavailable"; return; }
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const payload = await r.json(), list = normModels(payload); syncDropdowns(list);
+    let loaded = 0, mb = 0; const cur = selModel(); tb.innerHTML = "";
+    if (!list.length) tb.innerHTML = '<tr><td colspan="5" class="mu" style="text-align:center;padding:10px">No models found.</td></tr>';
+    for (const it of list) {
+      const n = it.name || it.id || it.model || "unknown", kind = it.kind || it.type || (String(n).includes(":") ? "lora" : "checkpoint");
+      const isL = String(it.status || "").toLowerCase() === "loaded" || it.loaded === true, mem = typeof it.memory_mb === "number" ? it.memory_mb : (typeof it.memory_bytes === "number" ? it.memory_bytes / 1048576 : 0);
+      if (isL) { loaded++; mb += mem; }
+      tb.append(el("tr", { cls: n === cur ? "act" : "", "data-m": n },
+        el("td", { title: it.path || "" }, el("span", { cls: "mono b7" }, n), kind !== "checkpoint" ? el("span", { cls: "bdg vi", style: "margin-left:4px" }, kind) : null),
+        el("td", {}, el("span", { cls: `bdg ${isL ? "ok" : ""}` }, isL ? "Loaded" : "Lazy")),
+        el("td", { cls: "mono mu" }, `${it.device || "—"}${it.quant ? ` / ${it.quant}` : ""}`),
+        el("td", { cls: "mono" }, mem > 0 ? `${mem.toFixed(0)} MB` : "—"),
+        el("td", {}, el("div", { cls: "macts" },
+          mkBtn("btn btn-xs", "Use", () => { pickModel(n); mgrMsg(`Active: ${n}`, "ok"); }),
+          ...(!isL ? [mkBtn("btn btn-p btn-xs", "Load", (e) => admLoad(n, e.target))] : [mkBtn("btn btn-xs", "Unload", (e) => admUnload(n, e.target)), mkBtn("btn btn-xs", "Reload", (e) => admReload(n, e.target))])
+        ))
+      ));
+    }
+    setBdg("mCnt", loaded > 0 ? "ok" : "", `${loaded}/${list.length}`);
+    pol.textContent = `${mb.toFixed(0)} MB active · max=${payload.max_loaded ?? "∞"} · idle=${payload.idle_unload_secs ? `${payload.idle_unload_secs}s` : "off"}`;
+  } catch (e) { setBdg("mCnt", "wn", "!"); pol.textContent = `Admin error: ${e.message || e}`; }
+}
+async function admReq(url, body, busy, okFn, btn, selAfter) {
+  mgrMsg(busy, "ac"); const prev = btn ? btn.textContent : ""; if (btn) { btn.disabled = true; btn.textContent = "..."; }
+  try {
+    const r = await fetch(url, { method: "POST", headers: authHeaders(true), body: JSON.stringify(body) }), d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    if (selAfter) pickModel(selAfter); mgrMsg(okFn(d), "ok"); await refreshHealth();
+  } catch (e) { mgrMsg(`Failed: ${e.message || e}`, "er"); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = prev; } }
+}
+function admLoad(s, b) { const body = { model: s }; if ($("mDev").value) body.device = $("mDev").value; if ($("mQnt").value) body.quant = $("mQnt").value; return admReq("/v1/admin/models/load", body, `Loading "${s}"...`, () => `Loaded "${s}".`, b, s); }
+const admUnload = (s, b) => admReq("/v1/admin/models/unload", { model: s }, `Unloading "${s}"...`, () => `Unloaded "${s}".`, b);
+const admReload = (s, b) => admReq("/v1/admin/reload", s ? { model: s } : {}, s ? `Reloading "${s}"...` : "Hot-reloading all...", (d) => `Reloaded: ${Array.isArray(d.reloaded) ? d.reloaded.join(", ") || "none" : (s || "all")}.`, b);
+function admSpec(isLoad, b) { const s = $("mSpec").value.trim(); if (s) (isLoad ? admLoad : admUnload)(s, b); }
+
+async function probeWebGpu() {
+  if (navigator?.gpu) try { const a = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" }); if (a) { const i = a.info || (a.requestAdapterInfo ? await a.requestAdapterInfo() : {}); setBdg("wBdg", "ok", `WebGPU: ${[i.vendor, i.architecture || i.device].filter(Boolean).join(" ") || "Ready"}`); if (!bEng) $("bDot").className = "dot wn"; return; } } catch (_) {}
+  setBdg("wBdg", "wn", "WebGPU unavailable · WASM CPU ready");
+}
+function buildBrowserUi() {
+  const g = $("sGrid"); g.innerHTML = "";
+  SLOTS.forEach(([k, t, def, accept]) => g.append(el("label", { cls: "slot", id: `s-${k}` }, el("b", {}, t), el("span", { id: `st-${k}` }, def), el("input", { type: "file", accept, cls: "hide", onchange: (e) => { (k === "lora" ? setLora : (f) => setSlot(k, f))(e.target.files[0]); e.target.value = ""; } }))));
+  onSdkChange();
+}
+function onSdkChange() {
+  const m = $("sdkM").value || "multilingual", dl = $("dlLinks"), pre = `/sdk/models/${m}/`; $("dlTag").textContent = m; dl.innerHTML = "";
+  [["laya-webgpu.wasm","/sdk/laya-webgpu.wasm","laya-webgpu.wasm"],["laya-webgpu.js","/sdk/laya-webgpu.js","laya-webgpu.js"],["Q8_0 .layaq",`${pre}model.q8_0.layaq`,`${m}-model.q8_0.layaq`],["Q4_0 .layaq",`${pre}model.q4_0.layaq`,`${m}-model.q4_0.layaq`],["tokenizer.json",`${pre}tokenizer/tokenizer.json`,`${m}-tokenizer.json`],["config.json",`${pre}encoder/config.json`,`${m}-config.json`],["rl_agent_config.json",`${pre}rl_agent_config.json`,`${m}-rl_agent_config.json`]]
+    .forEach(([t, href, download]) => dl.append(el("a", { cls: "btn btn-xs", href, download }, t)));
+  updateSnippets();
+}
+async function ensureSdk() { if (sdkMod) return sdkMod; $("bMsg").textContent = "Loading /sdk/laya-webgpu.js + .wasm..."; const mod = await import("/sdk/laya-webgpu.js"); if (typeof mod.default === "function") await mod.default("/sdk/laya-webgpu.wasm"); return (sdkMod = mod); }
+function setProg(show, lbl = "", pct = 0) { hide("pgW", !show); if (!show) return; const c = Math.max(0, Math.min(100, pct)); $("pgL").textContent = lbl; $("pgP").textContent = `${c.toFixed(0)}%`; $("pgF").style.width = `${c.toFixed(1)}%`; }
+
+async function fetchStream(url, { headers, signal, optional, label }) {
+  const r = await fetch(url, { headers, signal });
+  if (!r.ok) { if (optional && r.status === 404) return null; const e = new Error(`HTTP ${r.status} fetching ${url}`); e.status = r.status; throw e; }
+  const total = Number(r.headers.get("content-length")) || 0;
+  if (!r.body?.getReader) { const ab = await r.arrayBuffer(); setProg(true, `${label} (${fmtB(ab.byteLength)})`, 100); return new Uint8Array(ab); }
+  const reader = r.body.getReader(), chunks = [], t0 = performance.now(); let got = 0, pre = total > 0 ? new Uint8Array(total) : null;
+  while (true) {
+    const { done, value } = await reader.read(); if (done) break; if (!value?.byteLength) continue;
+    if (pre && got + value.byteLength <= pre.byteLength) pre.set(value, got);
+    else { if (pre) { if (got) chunks.push(pre.subarray(0, got)); pre = null; } chunks.push(value); }
+    got += value.byteLength;
+    const spd = `${fmtB(got / Math.max(0.05, (performance.now() - t0) / 1000))}/s`;
+    setProg(true, total ? `${label} · ${fmtB(got)} / ${fmtB(total)} (${spd})` : `${label} · ${fmtB(got)} (${spd})`, total ? (got / total) * 100 : 50);
+  }
+  if (pre) return got === pre.byteLength ? pre : pre.subarray(0, got);
+  const out = new Uint8Array(got); let off = 0; chunks.forEach((c) => { out.set(c, off); off += c.byteLength; }); return out;
+}
+function finishEng(eng, label, ms) {
+  if (bEng && bEng !== eng && typeof bEng.free === "function") try { bEng.free(); } catch (_) {}
+  bEng = eng; const info = bEng.backendInfo(); setBdg("eBdg", "ok", info.backend || "Ready"); $("bDot").className = "dot ok";
+  $("bMsg").textContent = `Loaded ${label} in ${ms} ms · ${info.backend} (${info.device || "local"}) · ${((info.memory_bytes || 0) / 1048576).toFixed(1)} MiB`;
+  (info.loaded_adapters || []).forEach(regAdp); if (mode === "server") setMode("browser"); updateSnippets();
+}
+async function initEngFromBytes(wBytes, tok, cfg, ag, label, t0) {
+  const mod = await ensureSdk(), loraB = files.pendingLora ? new Uint8Array(await files.pendingLora.file.arrayBuffer()) : undefined;
+  const eng = await mod.LayaBrowserEngine.loadFromBytes(wBytes, tok, cfg, ag, loraB, $("pGpu").value === "true");
+  if (files.pendingLora && loraB) regAdp("default");
+  finishEng(eng, label, (performance.now() - t0).toFixed(0));
+}
+async function loadFromServer() {
+  clearBanners(); const m = $("sdkM").value || "multilingual", q = $("sdkQ").value || "q8_0", preferWebGpu = $("pGpu").value === "true";
+  fetchCtrl?.abort(); fetchCtrl = new AbortController(); const signal = fetchCtrl.signal, headers = authHeaders();
+  $("ldSrv").disabled = true; hide("cnBtn", false); setBdg("eBdg", "ac", "Downloading...");
+  const urls = { modelUrl: `/sdk/models/${m}/model.${q}.layaq`, tokenizerUrl: `/sdk/models/${m}/tokenizer/tokenizer.json`, configUrl: `/sdk/models/${m}/encoder/config.json`, agentConfigUrl: `/sdk/models/${m}/rl_agent_config.json` };
+  try {
+    const mod = await ensureSdk(), t0 = performance.now();
+    if (typeof ReadableStream === "undefined") { setProg(true, `Loading ${m}...`, 50); const eng = await mod.LayaBrowserEngine.loadFromUrls({ ...urls, preferWebGpu }); setProg(false); finishEng(eng, `${m} (${q.toUpperCase()})`, (performance.now() - t0).toFixed(0)); return; }
+    const dec = new TextDecoder("utf-8");
+    const cfgB = await fetchStream(urls.configUrl, { headers, signal, optional: true, label: "config.json" });
+    const agB = await fetchStream(urls.agentConfigUrl, { headers, signal, optional: true, label: "rl_agent_config.json" });
+    const tokB = await fetchStream(urls.tokenizerUrl, { headers, signal, optional: false, label: "tokenizer.json" });
+    const wB = await fetchStream(urls.modelUrl, { headers, signal, optional: false, label: `model.${q}.layaq` });
+    setProg(true, "Compiling WebGPU / WASM engine...", 100);
+    await initEngFromBytes(wB, dec.decode(tokB), cfgB ? dec.decode(cfgB) : "", agB ? dec.decode(agB) : "", `${m} (${q.toUpperCase()})`, t0);
+    setProg(false);
+  } catch (e) {
+    setProg(false);
+    if (e?.name === "AbortError") { setBdg("eBdg", "wn", "Cancelled"); $("bMsg").textContent = "Download cancelled."; }
+    else { setBdg("eBdg", "er", "Load Failed"); $("bMsg").textContent = e?.status === 403 ? "HTTP 403 — enable --allow-model-download or drop local files." : String(e?.message || e); }
+  } finally { $("ldSrv").disabled = false; hide("cnBtn", true); fetchCtrl = null; }
+}
+function setSlot(k, f) { if (!f) return; files[k] = f; $(`st-${k}`).textContent = `${f.name} (${fmtB(f.size)})`; $(`s-${k}`).classList.add("ok"); }
+async function setLora(f) {
+  if (!f) return; const n = f.name.replace(/\.(safetensors|bin)$/i, "") || "local-lora";
+  files.pendingLora = { name: n, file: f }; $("st-lora").textContent = `${n} (${fmtB(f.size)})`; $("s-lora").classList.add("ok");
+  if (bEng) try { bEng.loadLoraFromBytes(n, new Uint8Array(await f.arrayBuffer())); regAdp(n); $("bMsg").textContent = `Hot-loaded LoRA "${n}".`; } catch (e) { $("bMsg").textContent = `LoRA error: ${e?.message || e}`; }
+}
+function regAdp(n) { ["bAdp", "bTopAdp"].forEach((id) => { const s = $(id); if (![...s.options].some((o) => o.value === n)) s.append(el("option", { value: n }, `lora: ${n}`)); s.value = n; }); hide("bAdpRow", false); updateSnippets(); }
+function ingestFiles(list) { for (const f of [...(list || [])]) { const lo = f.name.toLowerCase(); if (lo.includes("tokenizer")) setSlot("tokenizer", f); else if (lo.includes("rl_agent")) setSlot("agentConfig", f); else if (lo.endsWith("config.json")) setSlot("config", f); else if (lo.includes("lora") || lo.includes("adapter")) setLora(f); else if (/\.(safetensors|layaq|bin)$/.test(lo)) setSlot("weights", f); } }
+const dz = $("dz");
+dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("over"); });
+dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+dz.addEventListener("drop", (e) => { e.preventDefault(); dz.classList.remove("over"); ingestFiles(e.dataTransfer?.files); });
+async function loadFromLocal() {
+  clearBanners(); if (!files.weights || !files.tokenizer) { setBdg("eBdg", "wn", "Files Missing"); $("bMsg").textContent = "Select Weights (.layaq/.safetensors) and tokenizer.json."; return; }
+  $("ldLoc").disabled = true; setBdg("eBdg", "ac", "Loading...");
+  try { const t0 = performance.now(), [wBuf, tok, cfg, ag] = await Promise.all([files.weights.arrayBuffer(), files.tokenizer.text(), files.config ? files.config.text() : "", files.agentConfig ? files.agentConfig.text() : ""]); await initEngFromBytes(new Uint8Array(wBuf), tok, cfg, ag, files.weights.name, t0); }
+  catch (e) { setBdg("eBdg", "er", "Init Failed"); $("bMsg").textContent = String(e?.message || e); } finally { $("ldLoc").disabled = false; }
+}
+
+function clearBanners() { ["errBan", "absBan", "rtBan", "abBox"].forEach((id) => hide(id, true)); }
+function showErr(m) { setRTab("results"); $("errBan").textContent = m; hide("errBan", false); }
+function setRaw(d) { lastRaw = d; hide("rawW", false); $("rawPre").textContent = JSON.stringify(d, null, 2); }
+async function copyTxt(btnId, txt, orig = "Copy") {
+  try { await navigator.clipboard.writeText(txt); $(btnId).textContent = "Copied"; setTimeout(() => { $(btnId).textContent = orig; }, 1100); } catch (_) {}
+}
+const copyRaw = (e) => { e?.preventDefault(); e?.stopPropagation(); if (lastRaw) copyTxt("cpRaw", JSON.stringify(lastRaw, null, 2)); };
+const copyCode = () => copyTxt("cpCode", $("codePre").textContent);
+
+async function runRoute() {
+  clearBanners(); setRTab("results");
+  try {
+    const { stateVal, questionsVal } = parseInput(), body = { state: stateVal, questions: questionsVal, explain: true }, mdl = selModel();
+    if (mdl) body.model = mdl;
+    const t0 = performance.now(), r = await fetch("/v1/route", { method: "POST", headers: authHeaders(true), body: JSON.stringify(body) }), ms = performance.now() - t0, d = await r.json();
+    if (!r.ok) throw new Error(d.detail || JSON.stringify(d));
+    $("rtBan").innerHTML = `<b>Route</b> → <span class="mono">${esc(d.model)}${d.adapter ? `:${esc(d.adapter)}` : ""}</span> · ${esc(d.reason || "resolved")} <span class="mono mu">(${ms.toFixed(1)} ms)</span>`;
+    hide("rtBan", false); setRaw(d);
+  } catch (e) { showErr(`Route check failed: ${e.message || e}`); }
+}
+async function runPredict() {
+  clearBanners(); setRTab("results"); $("runBtn").disabled = true; $("runTxt").textContent = "Running...";
+  try {
+    const { stateVal, questionsVal } = parseInput(), mcRaw = $("minC").value.trim(), mc = mcRaw !== "" ? Number(mcRaw) : null;
+    if (mode === "browser") {
+      if (!bEng) { setRTab("browser"); setBdg("eBdg", "wn", "Load Model First"); $("bMsg").textContent = "Load a model via 'Load from Server' or drop local files below, then Run again."; return; }
+      const t0 = performance.now(), raw = await bEng.predict(typeof stateVal === "string" ? stateVal : JSON.stringify(stateVal), JSON.stringify(questionsVal), $("bAdp").value || undefined, Number.isFinite(mc) ? mc : undefined);
+      renderResult(typeof raw === "string" ? JSON.parse(raw) : raw, performance.now() - t0, null, `browser · ${bEng.backendInfo().backend}`, stateVal, questionsVal); return;
+    }
+    const body = { state: stateVal, questions: questionsVal }, mdl = selModel();
+    if (mdl) body.model = mdl; if (mc !== null && Number.isFinite(mc)) body.min_confidence = mc;
+    const t0 = performance.now(), r = await fetch("/v1/systemone", { method: "POST", headers: authHeaders(true), body: JSON.stringify(body) });
+    const wall = performance.now() - t0, infH = r.headers.get("x-inference-time-ms"), d = await r.json();
+    if (!r.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    const routed = d.routing?.model ? (d.routing.adapter ? `${d.routing.model}:${d.routing.adapter}` : d.routing.model) : (mdl || d.model || "auto");
+    renderResult(d, wall, infH ? Number(infH) : null, routed, stateVal, questionsVal);
+  } catch (e) { showErr(String(e?.message || e)); }
+  finally { $("runBtn").disabled = false; $("runTxt").textContent = "Run"; }
+}
+async function runAbCompare() {
+  clearBanners(); setRTab("results");
+  const mdl = selModel(); if (!mdl.includes(":")) return;
+  const base = mdl.split(":")[0], btn = $("abBtn"); btn.disabled = true; btn.textContent = "A/B...";
+  try {
+    const { stateVal, questionsVal } = parseInput(), mcRaw = $("minC").value.trim(), mc = mcRaw !== "" ? Number(mcRaw) : null;
+    const call = async (m) => {
+      const b = { state: stateVal, questions: questionsVal, model: m };
+      if (mc !== null && Number.isFinite(mc)) b.min_confidence = mc;
+      const t0 = performance.now(), r = await fetch("/v1/systemone", { method: "POST", headers: authHeaders(true), body: JSON.stringify(b) });
+      const d = await r.json(); if (!r.ok) throw new Error(`${m}: ${d.detail || d.error || r.status}`);
+      return { d, wall: performance.now() - t0, infer: Number(r.headers.get("x-inference-time-ms")) };
+    };
+    const [bRes, lRes] = await Promise.all([call(base), call(mdl)]);
+    renderResult(lRes.d, lRes.wall, lRes.infer, mdl, stateVal, questionsVal);
+    const ab = $("abBox"); ab.innerHTML = "";
+    const pickLbl = (a) => a?.choice !== undefined ? String(a.choice) : a?.score !== undefined ? fmt(a.score, 2) : a?.noul !== undefined ? (a.noul >= 0.5 ? `TRUE (${fmt(a.noul, 2)})` : `FALSE (${fmt(1 - a.noul, 2)})`) : "—";
+    const rows = Object.keys(questionsVal).map((qid) => {
+      const ba = bRes.d.answers?.[qid], la = lRes.d.answers?.[qid];
+      const bv = pickLbl(ba), lv = pickLbl(la), diff = bv !== lv;
+      const bc = ba?.answer_confidence ?? ba?.confidence, lc = la?.answer_confidence ?? la?.confidence;
+      const dc = typeof bc === "number" && typeof lc === "number" ? `${lc - bc >= 0 ? "+" : ""}${((lc - bc) * 100).toFixed(1)}%` : "—";
+      return el("tr", {},
+        el("td", { cls: "b7" }, qid),
+        el("td", {}, `${bv} `, el("span", { cls: "mu" }, `(${fmt(bc, 2)})`)),
+        el("td", {}, `${lv} `, el("span", { cls: "mu" }, `(${fmt(lc, 2)})`)),
+        el("td", {}, dc),
+        el("td", {}, el("span", { cls: `bdg ${diff ? "wn" : "ok"}` }, diff ? "CHANGED" : "SAME"))
+      );
+    });
+    ab.append(
+      el("div", { cls: "row between" },
+        el("span", { cls: "slbl" }, `A/B Compare · ${base} vs ${mdl}`),
+        el("span", { cls: "mono mu s11" }, `base ${fmt(bRes.infer, 1)}ms · lora ${fmt(lRes.infer, 1)}ms`)
+      ),
+      el("table", { cls: "ab-tbl" }, el("thead", {}, el("tr", {}, el("th", {}, "Question"), el("th", {}, base), el("th", {}, mdl), el("th", {}, "Δ Conf"), el("th", {}, "Diff"))), el("tbody", {}, ...rows))
+    );
+    hide("abBox", false);
+  } catch (e) { showErr(`A/B compare failed: ${e.message || e}`); }
+  finally { btn.disabled = false; btn.textContent = "A/B"; }
+}
+const mp = (k, v, extra = {}) => el("span", { cls: "mp", ...extra }, `${k} `, el("b", {}, v));
+function qChoices(qDef, a) {
+  const t = qDef?.type || a?.type || (a?.choice !== undefined ? "choice" : a?.score !== undefined ? "score" : "noul");
+  if (t === "choice") {
+    const keys = Array.isArray(qDef?.criteria) ? qDef.criteria.map(String) : qDef?.criteria && typeof qDef.criteria === "object" ? Object.keys(qDef.criteria) : Object.keys(a?.probabilities || {});
+    return { t, items: keys.map((k) => [k, k]) };
+  }
+  if (t === "score") {
+    const leg = a?.legend || {};
+    const n = Array.isArray(qDef?.criteria) ? qDef.criteria.length : Object.keys(a?.probabilities || a?.distribution || {}).length || 3;
+    return { t, items: Array.from({ length: n }, (_, i) => [String(i), leg[String(i)] ? `${i}: ${leg[String(i)]}` : `level ${i}`]) };
+  }
+  return { t: "noul", items: [["true", "true"], ["false", "false"]] };
+}
+function renderResult(d, wall, infer, mdl, stateVal, questionsVal) {
+  hide("latStrip", false); $("latStrip").title = d.routing?.reason || "";
+  $("latTxt").textContent = [`${wall.toFixed(1)} ms wall`, Number.isFinite(infer) ? `${infer.toFixed(1)} ms infer` : null, mdl].filter(Boolean).join(" · ");
+  const u = d.usage;
+  $("useTxt").textContent = u ? `${u.input_tokens ?? "—"} tok${u.state_tokens_dropped ? ` · ${u.state_tokens_dropped} dropped` : ""}${u.truncated ? " · truncated" : ""}` : "";
+  const low = Array.isArray(d.low_confidence) ? d.low_confidence : [];
+  if (d.abstention === true || low.length) { $("absBan").textContent = `Abstention (min_confidence=${d.abstention_threshold ?? "auto"}): low conf on [${low.join(", ")}]`; hide("absBan", false); }
+  const predLabels = {};
+  for (const [qid, a] of Object.entries(d.answers || {})) {
+    const t = a.type || (a.choice !== undefined ? "choice" : a.score !== undefined ? "score" : "noul");
+    if (t === "choice") predLabels[qid] = String(a.choice ?? "");
+    else if (t === "score") { const n = Object.keys(a.probabilities || a.distribution || {}).length || 1; predLabels[qid] = Math.max(0, Math.min(n - 1, Math.round(Number(a.score) || 0))); }
+    else predLabels[qid] = (typeof a.noul === "number" ? a.noul : 0) >= 0.5;
+  }
+  lastRun = stateVal !== undefined && questionsVal ? { state: stateVal, questions: questionsVal, labels: predLabels } : null;
+  const box = $("ansBox"); box.innerHTML = "";
+  for (const [qid, a] of Object.entries(d.answers || {})) {
+    const t = a.type || (a.choice !== undefined ? "choice" : a.score !== undefined ? "score" : "noul");
+    let win = "", wCls = "aw", entries = [];
+    if (t === "choice") { win = String(a.choice); entries = Object.entries(a.probabilities || {}).sort((x, y) => y[1] - x[1]); }
+    else if (t === "score") {
+      const dist = a.distribution || a.probabilities || {}, leg = a.legend || {};
+      entries = (Array.isArray(dist) ? dist.map((p, i) => [String(i), p]) : Object.entries(dist).sort((x, y) => x[0] - y[0])).map(([k, p]) => [leg[k] ? `${k}: ${leg[k]}` : `level ${k}`, Number(p)]);
+      win = `${fmt(a.score, 2)} / ${Math.max(1, entries.length - 1)}`;
+    } else { const pT = typeof a.noul === "number" ? a.noul : 0, ok = pT >= 0.5; win = `${ok ? "TRUE" : "FALSE"} · ${((ok ? pT : 1 - pT) * 100).toFixed(1)}%`; wCls = ok ? "aw ok" : "aw"; entries = [["true", pT], ["false", Math.max(0, 1 - pT)]]; }
+    const act = a.action?.act_probability, abst = a.abstained === true || a.abstention === "abstained" || a.low_confidence === true || low.includes(qid) || (typeof act === "number" && act < 0.5);
+    if (abst) wCls = "aw wn";
+    const jev = a.x_jev_confidence !== undefined ? a.x_jev_confidence : jevConf(entries.map(([, v]) => Number(v))), topP = Math.max(...entries.map(([, v]) => Number(v)), -1);
+    let fixBar = null, fixBtn = null;
+    if (lastRun) {
+      const qc = qChoices(questionsVal?.[qid], a);
+      const sel = el("select", { onchange: (e) => { lastRun.labels[qid] = qc.t === "score" ? Number(e.target.value) : qc.t === "noul" ? e.target.value === "true" : e.target.value; } },
+        ...qc.items.map(([v, lbl]) => el("option", { value: v, selected: String(predLabels[qid]) === v }, lbl))
+      );
+      const stSpan = el("span", { cls: "mono s11 mu" });
+      fixBar = el("div", { cls: "fixbar hide" },
+        el("span", { cls: "mu s11" }, "Correct:"), sel,
+        mkBtn("btn btn-p btn-xs", "Save Feedback", (e) => saveFeedback(e.target, stSpan)),
+        stSpan
+      );
+      fixBtn = mkBtn("btn btn-xs", "Fix & Save", () => fixBar.classList.toggle("hide"), { title: "Correct label and save to /v1/admin/feedback" });
+    }
+    box.append(el("div", { cls: "box" },
+      el("div", { cls: "row between" },
+        el("div", { cls: "row" }, el("span", { cls: "mono b7" }, qid), el("span", { cls: "bdg" }, t), el("span", { cls: `bdg ${abst ? "wn" : "ok"}` }, abst ? "ABSTAIN" : "ACT")),
+        el("div", { cls: "row" }, el("span", { cls: wCls }, win), fixBtn)
+      ),
+      el("div", {}, ...entries.map(([lbl, prob]) => { const p = Number(prob), pct = Math.max(0, Math.min(100, p * 100)), top = p === topP && topP > 0 ? " top" : ""; return el("div", { cls: "prow" }, el("div", { cls: `pmeta${top}` }, el("span", { cls: "plbl", title: lbl }, lbl), el("span", {}, `${pct.toFixed(1)}%`)), el("div", { cls: "ptrack" }, el("div", { cls: `pfill${top}`, style: `width:${pct.toFixed(1)}%` }))); })),
+      el("div", { cls: "metrics" }, mp("conf", fmt(a.confidence)), mp("x_jev", fmt(jev)), mp("ans", fmt(a.answer_confidence)), typeof act === "number" ? mp("act", fmt(act, 2)) : null),
+      fixBar
+    ));
+  }
+  setRaw(d);
+}
+
+/* Phase 3: Feedback, Templates, Pre-Label, Training Jobs */
+function updateFbBadges(count) {
+  fbCount = Number(count) || 0;
+  $("useFbBtn").textContent = `Use Feedback (${fbCount})`;
+  $("fbCnt").textContent = String(fbCount); hide("fbCnt", fbCount <= 0);
+  $("resFbBtn").textContent = `Feedback: ${fbCount}`; hide("resFbBtn", fbCount <= 0);
+}
+async function refreshFeedback() {
+  try {
+    const r = await fetch("/v1/admin/feedback?dataset=feedback&limit=10", { headers: authHeaders() });
+    if (!r.ok) return;
+    const d = await r.json(); updateFbBadges(d.count ?? 0);
+  } catch (_) {}
+}
+async function saveFeedback(btn, stEl) {
+  if (!lastRun) return;
+  const prev = btn.textContent; btn.disabled = true; btn.textContent = "Saving...";
+  try {
+    const r = await fetch("/v1/admin/feedback", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ state: lastRun.state, questions: lastRun.questions, labels: lastRun.labels, dataset: "feedback" }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || d.error || `HTTP ${r.status}`);
+    updateFbBadges(d.count);
+    if (stEl) { stEl.textContent = `Saved (#${d.count})`; stEl.style.color = "var(--ok)"; }
+  } catch (e) {
+    if (stEl) { stEl.textContent = `Error: ${e.message || e}`; stEl.style.color = "var(--er)"; }
+    else showErr(`Save feedback failed: ${e.message || e}`);
+  } finally { btn.disabled = false; btn.textContent = prev; }
+}
+
+function downloadBlob(name, content, mime) {
+  const url = URL.createObjectURL(new Blob([content], { type: mime })), a = el("a", { href: url, download: name });
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function csvCell(v) {
+  const s = String(v ?? "");
+  return /[,"\n\r]/.test(s) || /^\s|\s$/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+function parseCsv(raw) {
+  const txt = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  const rows = []; let row = [], cur = "", q = false;
+  for (let i = 0; i < txt.length; i++) {
+    const c = txt[i];
+    if (q) {
+      if (c === '"') { if (txt[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+      else cur += c;
+    } else if (c === '"' && !cur) q = true;
+    else if (c === ",") { row.push(cur); cur = ""; }
+    else if (c === "\r" || c === "\n") {
+      if (c === "\r" && txt[i + 1] === "\n") i++;
+      row.push(cur); cur = "";
+      if (row.some((x) => x.trim())) rows.push(row);
+      row = [];
+    } else cur += c;
+  }
+  if (cur || row.length) { row.push(cur); if (row.some((x) => x.trim())) rows.push(row); }
+  return rows;
+}
+function trMsg(txt, cls = "") { const b = $("trFb"); if (!txt) { hide("trFb", true); return; } b.className = `ban ${cls}`; b.textContent = txt; hide("trFb", false); }
+
+async function exportTemplate(fmtType) {
+  trMsg("");
+  try {
+    const { questionsVal } = parseInput();
+    const r = await fetch("/v1/admin/template", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ questions: questionsVal, format: fmtType }) });
+    const ct = r.headers.get("content-type") || "";
+    if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || `HTTP ${r.status}`); }
+    if (ct.includes("application/json")) {
+      const d = await r.json();
+      downloadBlob(d.filename || `laya_template.${fmtType}`, d.content || "", fmtType === "csv" ? "text/csv;charset=utf-8" : "application/x-ndjson;charset=utf-8");
+    } else {
+      downloadBlob(`laya_template.${fmtType}`, await r.text(), fmtType === "csv" ? "text/csv;charset=utf-8" : "application/x-ndjson;charset=utf-8");
+    }
+    trMsg(`Exported ${fmtType.toUpperCase()} template for ${Object.keys(questionsVal).length} question(s).`, "ok");
+  } catch (e) { trMsg(`Template export failed: ${e.message || e}`, "er"); }
+}
+
+function clearTrainData() {
+  Object.assign(trData, { kind: null, text: "", datasetName: "", rows: 0, name: "" });
+  $("trDataInfo").innerHTML = 'Drop labeled <span class="mono">.csv</span> / <span class="mono">.jsonl</span>, or pre-label unlabeled states:';
+  hide("trClrBtn", true); hide("trBal", true); hide("trDataErr", true);
+}
+function renderBalance(counts) {
+  const b = $("trBal"); b.innerHTML = "";
+  const pills = [];
+  for (const [qid, map] of Object.entries(counts || {})) {
+    for (const [k, n] of Object.entries(map || {})) pills.push(el("span", { cls: "bdg" }, `${qid}=${k}: ${n}`));
+  }
+  if (!pills.length) { hide("trBal", true); return; }
+  pills.slice(0, 12).forEach((p) => b.append(p));
+  if (pills.length > 12) b.append(el("span", { cls: "bdg" }, `+${pills.length - 12} more`));
+  hide("trBal", false);
+}
+function validateTrainClient(kind, text) {
+  let qObj = {}; try { qObj = parseInput().questionsVal; } catch (_) {}
+  const qids = Object.keys(qObj), counts = Object.fromEntries(qids.map((k) => [k, {}])), errs = [];
+  const checkVal = (qid, v, rowNo) => {
+    const q = qObj[qid]; if (!q) return;
+    if (v == null || String(v).trim() === "") { errs.push(`Row ${rowNo}: missing '${qid}'`); return; }
+    const s = String(v).trim();
+    if (q.type === "choice") {
+      const ok = Array.isArray(q.criteria) ? q.criteria.map(String) : Object.keys(q.criteria || {});
+      if (ok.length && !ok.includes(s)) errs.push(`Row ${rowNo}: '${qid}'='${s}' not in [${ok.join(", ")}]`);
+      else counts[qid][s] = (counts[qid][s] || 0) + 1;
+    } else if (q.type === "score") {
+      const n = Number(s), max = (q.criteria?.length || 1) - 1;
+      if (!Number.isInteger(n) || n < 0 || n > max) errs.push(`Row ${rowNo}: '${qid}'='${s}' expected int 0..${max}`);
+      else counts[qid][String(n)] = (counts[qid][String(n)] || 0) + 1;
+    } else {
+      const lo = s.toLowerCase();
+      if (!["true", "false", "1", "0", "yes", "no"].includes(lo)) errs.push(`Row ${rowNo}: '${qid}'='${s}' expected boolean`);
+      else { const b = ["true", "1", "yes"].includes(lo) ? "true" : "false"; counts[qid][b] = (counts[qid][b] || 0) + 1; }
+    }
+  };
+  let rowCount = 0;
+  if (kind === "csv") {
+    const recs = parseCsv(text); if (recs.length < 2) return { rows: 0, counts, errs: ["CSV needs header + at least 1 row."] };
+    const hdr = recs[0].map((h) => h.trim()), stIdx = hdr.indexOf("state");
+    if (stIdx < 0) errs.push("Missing 'state' column in CSV header.");
+    const qIdx = Object.fromEntries(qids.map((q) => [q, hdr.indexOf(q)]));
+    qids.forEach((q) => { if (qIdx[q] < 0) errs.push(`Missing '${q}' column in CSV header.`); });
+    rowCount = recs.length - 1;
+    if (!errs.length) {
+      for (let i = 1; i < recs.length; i++) {
+        if (!(recs[i][stIdx] || "").trim()) errs.push(`Row ${i}: empty state`);
+        qids.forEach((q) => checkVal(q, recs[i][qIdx[q]], i));
+      }
+    }
+  } else {
+    const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    rowCount = lines.length;
+    lines.forEach((l, i) => {
+      try {
+        const o = JSON.parse(l), lbs = o.labels || o.expected || o;
+        if (o.state == null || (typeof o.state === "string" && !o.state.trim())) errs.push(`Row ${i + 1}: empty state`);
+        qids.forEach((q) => checkVal(q, lbs[q], i + 1));
+      } catch (e) { errs.push(`Row ${i + 1}: invalid JSON (${e.message})`); }
+    });
+  }
+  return { rows: rowCount, counts, errs };
+}
+function loadTrainText(kind, text, name) {
+  const v = validateTrainClient(kind, text);
+  Object.assign(trData, { kind, text, datasetName: "", rows: v.rows, name });
+  $("trDataInfo").innerHTML = `<span class="bdg ${v.errs.length ? "er" : "ok"}">${v.errs.length ? `${v.errs.length} err` : "Valid"}</span> <span class="mono b7">${esc(name)}</span> · ${v.rows} rows (${kind.toUpperCase()})`;
+  hide("trClrBtn", false); renderBalance(v.counts);
+  if (v.errs.length) { $("trDataErr").textContent = v.errs.slice(0, 3).join(" | "); hide("trDataErr", false); }
+  else hide("trDataErr", true);
+}
+async function ingestTrainFile(f) {
+  if (!f) return;
+  const text = await f.text(), kind = f.name.toLowerCase().endsWith(".jsonl") || text.trim().startsWith("{") ? "jsonl" : "csv";
+  loadTrainText(kind, text, f.name);
+}
+function useSavedFeedback(jump) {
+  if (jump) setRTab("train");
+  Object.assign(trData, { kind: "dataset_name", text: "", datasetName: "feedback", rows: fbCount, name: "feedback.jsonl" });
+  $("trDataInfo").innerHTML = `<span class="bdg ok">Saved Feedback</span> <span class="mono b7">dataset: feedback</span> (${fbCount} rows)`;
+  hide("trClrBtn", false); hide("trBal", true); hide("trDataErr", true);
+}
+
+const trDz = $("trDz");
+trDz.addEventListener("dragover", (e) => { e.preventDefault(); trDz.classList.add("over"); });
+trDz.addEventListener("dragleave", () => trDz.classList.remove("over"));
+trDz.addEventListener("drop", (e) => { e.preventDefault(); trDz.classList.remove("over"); const f = e.dataTransfer?.files?.[0]; if (f) ingestTrainFile(f); });
+
+async function runPrelabelFile(f) {
+  if (!f) return;
+  trMsg("Pre-labeling states...", "ac"); $("preBtn").disabled = true;
+  try {
+    const { questionsVal } = parseInput(), raw = await f.text(), lo = f.name.toLowerCase();
+    let states = [];
+    if (lo.endsWith(".jsonl")) {
+      states = raw.replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((l) => { const o = JSON.parse(l); return o.state ?? o; });
+    } else {
+      const recs = parseCsv(raw);
+      if (recs.length && recs[0].map((x) => x.trim().toLowerCase()).includes("state")) {
+        const si = recs[0].map((x) => x.trim().toLowerCase()).indexOf("state");
+        states = recs.slice(1).map((r) => (r[si] || "").trim()).filter(Boolean);
+      } else {
+        states = raw.replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      }
+    }
+    if (!states.length) throw new Error("No states found in file.");
+    const mcRaw = $("minC").value.trim(), minConf = mcRaw !== "" && Number.isFinite(Number(mcRaw)) ? Number(mcRaw) : 0.85;
+    const mdl = selModel() || "multilingual", allRows = [];
+    for (let i = 0; i < states.length; i += 64) {
+      const chunk = states.slice(i, i + 64);
+      const r = await fetch("/v1/admin/prelabel", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ states: chunk, questions: questionsVal, model: mdl, min_confidence: minConf }) });
+      const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+      (d.rows || []).forEach((rw) => allRows.push({ ...rw, index: i + (rw.index || 0) }));
+    }
+    allRows.sort((a, b) => Number(Boolean(b.needs_review)) - Number(Boolean(a.needs_review)) || (a.min_confidence ?? 0) - (b.min_confidence ?? 0));
+    preState = { rows: allRows, questions: questionsVal, qids: Object.keys(questionsVal), minConf };
+    renderPrelabel();
+    trMsg(`Pre-labeled ${allRows.length} rows (${allRows.filter((r) => r.needs_review).length} need review < ${minConf}).`, "ok");
+  } catch (e) { trMsg(`Pre-label failed: ${e.message || e}`, "er"); }
+  finally { $("preBtn").disabled = false; }
+}
+function renderPrelabel() {
+  if (!preState) return;
+  const { rows, questions, qids, minConf } = preState, rev = rows.filter((r) => r.needs_review).length;
+  $("preSum").textContent = `${rows.length} rows · ${rev} needs review (< ${minConf})`;
+  $("preHead").innerHTML = ""; $("preBody").innerHTML = "";
+  $("preHead").append(el("tr", {}, el("th", {}, "State"), el("th", {}, "Conf"), ...qids.map((q) => el("th", {}, q))));
+  rows.forEach((rw) => {
+    const stText = typeof rw.state === "string" ? rw.state : JSON.stringify(rw.state);
+    const confBdg = el("span", { cls: `bdg ${rw.needs_review ? "wn" : "ok"}` }, fmt(rw.min_confidence, 2));
+    const tr = el("tr", { cls: rw.needs_review ? "rev" : "" },
+      el("td", {}, el("div", { cls: "pre-st", title: stText }, stText)),
+      el("td", { cls: "mono" }, confBdg)
+    );
+    qids.forEach((qid) => {
+      const qc = qChoices(questions[qid], null), cur = rw.labels?.[qid];
+      const sel = el("select", { onchange: (e) => {
+        rw.labels[qid] = qc.t === "score" ? Number(e.target.value) : qc.t === "noul" ? e.target.value === "true" : e.target.value;
+        rw.needs_review = false; tr.classList.remove("rev"); confBdg.className = "bdg ok"; confBdg.textContent = "edited";
+        $("preSum").textContent = `${rows.length} rows · ${rows.filter((x) => x.needs_review).length} needs review (< ${minConf})`;
+      } }, ...qc.items.map(([v, lbl]) => el("option", { value: v, selected: String(cur) === v }, lbl)));
+      tr.append(el("td", {}, sel));
+    });
+    $("preBody").append(tr);
+  });
+  hide("preWrap", false);
+}
+function buildPrelabelCsv() {
+  const { rows, qids } = preState;
+  const lines = [["state", ...qids].map(csvCell).join(",")];
+  rows.forEach((rw) => {
+    const st = typeof rw.state === "string" ? rw.state : JSON.stringify(rw.state);
+    lines.push([st, ...qids.map((q) => rw.labels?.[q] ?? "")].map(csvCell).join(","));
+  });
+  return "\uFEFF" + lines.join("\n") + "\n";
+}
+function downloadPrelabelCsv() { if (preState) downloadBlob("laya_prelabeled.csv", buildPrelabelCsv(), "text/csv;charset=utf-8"); }
+function applyPrelabelToTrain() { if (!preState) return; loadTrainText("csv", buildPrelabelCsv(), "prelabeled.csv"); hide("preWrap", true); trMsg(`Loaded ${preState.rows.length} reviewed rows for training.`, "ok"); }
+
+async function startTraining() {
+  trMsg("");
+  if (!trData.kind) { trMsg("Import a CSV/JSONL dataset, Pre-Label a CSV, or click 'Use Feedback' first.", "wn"); return; }
+  const btn = $("trStartBtn"); btn.disabled = true; btn.textContent = "Starting...";
+  try {
+    const { questionsVal } = parseInput(), rank = Number($("trRank").value) || 8;
+    const body = {
+      base_model: $("trBase").value || "multilingual",
+      adapter_name: $("trAdp").value.trim() || "custom-adapter",
+      mode: $("trMode").value || "lora+calibrate",
+      device: $("trDev").value || "auto",
+      questions: questionsVal,
+      rank, alpha: rank * 2,
+      epochs: Math.max(1, Number($("trEp").value) || 3),
+      lang: $("trLang").value.trim() || undefined,
+      auto_reload: $("trRel").checked
+    };
+    if (trData.kind === "csv") body.csv = trData.text;
+    else if (trData.kind === "jsonl") body.jsonl = trData.text;
+    else body.dataset_name = trData.datasetName || "feedback";
+
+    const r = await fetch("/v1/admin/train", { method: "POST", headers: authHeaders(true), body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const errs = Array.isArray(d.errors) && d.errors.length ? " · " + d.errors.slice(0, 3).map((e) => e.message).join(" | ") : "";
+      throw new Error((d.detail || d.error || `HTTP ${r.status}`) + errs);
+    }
+    trMsg(`Started job ${d.job_id} (${d.mode} on ${d.device}).`, "ok");
+    activeJobId = d.job_id; renderJob(d); startJobPoll(d.job_id); refreshJobs(d.job_id);
+  } catch (e) { trMsg(`Train failed: ${e.message || e}`, "er"); }
+  finally { btn.disabled = false; btn.textContent = "Start Training"; }
+}
+function stopJobPoll() { if (jobTimer) { clearTimeout(jobTimer); jobTimer = null; } }
+function startJobPoll(id) {
+  stopJobPoll();
+  jobTimer = setTimeout(() => pollJob(id), 1200);
+}
+async function pollJob(id) {
+  try {
+    const r = await fetch(`/v1/admin/train/${encodeURIComponent(id)}`, { headers: authHeaders() });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (activeJobId === id) renderJob(j);
+    if (j.status === "queued" || j.status === "running") startJobPoll(id);
+    else { stopJobPoll(); if (j.status === "completed") refreshHealth(); }
+  } catch (_) {}
+}
+async function refreshJobs(preferId) {
+  try {
+    const r = await fetch("/v1/admin/train", { headers: authHeaders() });
+    if (!r.ok) return;
+    const d = await r.json(); jobsList = Array.isArray(d.jobs) ? d.jobs : (Array.isArray(d) ? d : []);
+    const sel = $("trJobSel"); sel.innerHTML = "";
+    jobsList.forEach((j) => sel.append(el("option", { value: j.job_id }, `${j.job_id} · ${j.adapter_name} (${j.status})`)));
+    hide("trJobSel", jobsList.length === 0);
+    if (!jobsList.length) return;
+    const target = preferId || (activeJobId && jobsList.some((j) => j.job_id === activeJobId) ? activeJobId : jobsList[0].job_id);
+    sel.value = target; activeJobId = target;
+    const cur = jobsList.find((j) => j.job_id === target);
+    if (cur) { renderJob(cur); if (cur.status === "queued" || cur.status === "running") startJobPoll(cur.job_id); }
+  } catch (_) {}
+}
+function selectJob(id) { activeJobId = id; const j = jobsList.find((x) => x.job_id === id); if (j) renderJob(j); pollJob(id); }
+function renderJob(j) {
+  const st = String(j.status || "idle").toLowerCase();
+  const cls = st === "completed" ? "ok" : st === "failed" ? "er" : st === "running" ? "ac" : "wn";
+  setBdg("trJobSt", cls, `${st}${j.engine ? ` · ${j.engine}` : ""}`);
+  hide("trPgW", false);
+  const pct = st === "completed" ? 100 : j.total_steps ? Math.min(99, (j.step / j.total_steps) * 100) : j.epochs && j.epoch ? Math.min(95, (j.epoch / j.epochs) * 100) : st === "running" ? 25 : 5;
+  const info = [`${j.target_model || j.adapter_name} (${j.mode})`, j.epoch ? `ep ${j.epoch}/${j.epochs}` : null, j.total_steps ? `step ${j.step ?? 0}/${j.total_steps}` : null, typeof j.loss === "number" ? `loss ${j.loss.toFixed(3)}` : null, typeof j.val_acc === "number" ? `val_acc ${(j.val_acc * 100).toFixed(1)}%` : null].filter(Boolean).join(" · ");
+  $("trPgL").textContent = info; $("trPgP").textContent = `${pct.toFixed(0)}%`; $("trPgF").style.width = `${pct.toFixed(1)}%`;
+
+  const m = $("trMetrics"); m.innerHTML = "";
+  const b = j.before, a = j.after;
+  if (b || a) {
+    if (b?.val_acc != null || a?.val_acc != null) m.append(mp("Acc", `${b?.val_acc != null ? (b.val_acc * 100).toFixed(1) + "%" : "—"} → ${a?.val_acc != null ? (a.val_acc * 100).toFixed(1) + "%" : "—"}`));
+    if (b?.val_ece != null || a?.val_ece != null) m.append(mp("ECE", `${fmt(b?.val_ece, 3)} → ${fmt(a?.val_ece, 3)}`));
+    if (b?.val_nll != null || a?.val_nll != null) m.append(mp("NLL", `${fmt(b?.val_nll, 3)} → ${fmt(a?.val_nll, 3)}`));
+  }
+  if (typeof j.recommended_min_confidence === "number") {
+    m.append(mp("Rec min_conf", j.recommended_min_confidence.toFixed(2), { cls: "mp click", title: "Click to apply to min_conf input", onclick: () => { $("minC").value = j.recommended_min_confidence.toFixed(2); updateSnippets(); } }));
+  }
+  if (j.passed_gate !== null && j.passed_gate !== undefined) m.append(el("span", { cls: `bdg ${j.passed_gate ? "ok" : "wn"}` }, j.passed_gate ? "Gate PASS" : "Gate HOLD"));
+  if (j.reloaded) m.append(el("span", { cls: "bdg ok" }, "Hot-Reloaded"));
+  if (st === "completed" && j.target_model) {
+    m.append(mkBtn("btn btn-p btn-xs", `Test ${j.target_model}`, () => { pickModel(j.target_model); setRTab("results"); runPredict(); }));
+  }
+  hide("trMetrics", !m.childNodes.length);
+  if (j.error || j.reload_error) { $("trJobErr").textContent = j.error || j.reload_error; hide("trJobErr", false); }
+  else hide("trJobErr", true);
+}
+
+function updateSkillLink() {
+  const origin = window.location?.origin && window.location.origin !== "null" ? window.location.origin : "http://127.0.0.1:7885";
+  $("skillZipLink").href = `/sdk/laya-skill.zip?base_url=${encodeURIComponent(origin)}`;
+}
+
+function setCTab(t) { ctab = t; document.querySelectorAll("[data-ct]").forEach((b) => b.classList.toggle("active", b.dataset.ct === t)); updateSnippets(); }
+function toPy(v, d = 0) {
+  const p = "    ".repeat(d), q = "    ".repeat(d + 1);
+  if (v == null) return "None"; if (typeof v === "boolean") return v ? "True" : "False"; if (typeof v === "number") return Number.isFinite(v) ? String(v) : "None"; if (typeof v === "string") return JSON.stringify(v);
+  if (Array.isArray(v)) return v.length ? `[\n${v.map((x) => `${q}${toPy(x, d + 1)}`).join(",\n")}\n${p}]` : "[]";
+  const e = Object.entries(v); return e.length ? `{\n${e.map(([k, val]) => `${q}${JSON.stringify(k)}: ${toPy(val, d + 1)}`).join(",\n")}\n${p}}` : "{}";
+}
+function updateSnippets() {
+  const { val: stateVal } = detectState();
+  let qObj = {}; try { qObj = qview === "json" ? JSON.parse($("qJson").value) : qToObj(qModel); } catch (_) {}
+  const origin = window.location?.origin && window.location.origin !== "null" ? window.location.origin : "http://127.0.0.1:7885";
+  const mdl = selModel(), q = $("sdkQ")?.value || "q8_0", adp = $("bAdp")?.value || "", mcRaw = $("minC").value.trim(), mc = mcRaw !== "" ? Number(mcRaw) : null, key = $("apiK").value.trim();
+  const payload = { state: stateVal, questions: qObj }; if (mdl) payload.model = mdl; if (mc !== null && Number.isFinite(mc)) payload.min_confidence = mc;
+  let code = "";
+  if (ctab === "js") {
+    const base = (mdl || $("sdkM")?.value || "multilingual").split(":")[0], lora = mdl.includes(":") ? mdl.split(":")[1] : adp;
+    code = `import init, { LayaBrowserEngine } from "${origin}/sdk/laya-webgpu.js";\n\nawait init("${origin}/sdk/laya-webgpu.wasm");\nconst engine = await LayaBrowserEngine.loadFromUrls({\n  modelUrl: "${origin}/sdk/models/${base}/model.${q}.layaq",\n  tokenizerUrl: "${origin}/sdk/models/${base}/tokenizer/tokenizer.json",\n  configUrl: "${origin}/sdk/models/${base}/encoder/config.json",\n  agentConfigUrl: "${origin}/sdk/models/${base}/rl_agent_config.json",${lora ? `\n  loraUrl: "${origin}/sdk/loras/${lora}",\n  loraName: "${lora}",` : ""}\n  preferWebGpu: true,\n});\n\nconst state = ${JSON.stringify(stateVal, null, 2)};\nconst questions = ${JSON.stringify(qObj, null, 2)};\nconst out = await engine.predict(typeof state === "string" ? state : JSON.stringify(state), JSON.stringify(questions), ${lora ? JSON.stringify(lora) : "undefined"}${mc !== null && Number.isFinite(mc) ? `, ${mc}` : ""});\nconsole.log(engine.backendInfo(), out);`;
+  } else if (ctab === "curl") {
+    code = `curl -sS -X POST "${origin}/v1/systemone" \\\n  -H "Content-Type: application/json"${key ? ` \\\n  -H "Authorization: Bearer ${key}"` : ""} \\\n  -d '${JSON.stringify(payload, null, 2).replace(/'/g, "'\\''")}'`;
+  } else if (ctab === "python") {
+    code = `import requests\n\nresp = requests.post(\n    "${origin}/v1/systemone",\n    headers=${JSON.stringify(key ? { Authorization: `Bearer ${key}` } : {})},\n    json=${toPy(payload, 1)},\n    timeout=10,\n)\nresp.raise_for_status()\nfor qid, ans in resp.json()["answers"].items():\n    print(qid, "->", ans.get("choice", ans.get("score", ans.get("noul"))), "conf=", ans.get("confidence"))`;
+  } else if (ctab === "rust") {
+    code = `use serde_json::json;\n\nfn main() -> Result<(), Box<dyn std::error::Error>> {\n    let body = json!(${JSON.stringify(payload, null, 4)});\n    let resp: serde_json::Value = ureq::post("${origin}/v1/systemone")${key ? `\n        .header("Authorization", "Bearer ${key}")` : ""}\n        .send_json(&body)?.body_mut().read_json()?;\n    println!("{}", serde_json::to_string_pretty(&resp)?);\n    Ok(())\n}`;
+  } else {
+    const mcpCfg = {
+      mcpServers: {
+        "laya-http": {
+          type: "http",
+          url: `${origin}/mcp`,
+          ...(key ? { headers: { Authorization: `Bearer ${key}` } } : {})
+        },
+        "laya-stdio": {
+          command: "laya-server",
+          args: ["mcp", "--remote", origin, ...(key ? ["--api-key", key] : [])]
+        }
+      }
+    };
+    code = JSON.stringify(mcpCfg, null, 2);
+  }
+  $("codePre").textContent = code;
+}
+
+document.addEventListener("click", () => hide("kPop", true));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") hide("kPop", true); if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); runPredict(); } });
+try { const t = localStorage.getItem("laya_theme"); if (t === "light" || t === "dark") applyTheme(t); } catch (_) {}
+buildBrowserUi(); updateSkillLink(); loadPreset("vn_support"); probeWebGpu(); refreshHealth();
+</script>
+</body>
+</html>

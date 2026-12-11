@@ -1,0 +1,45 @@
+[package]
+name = "laya-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified cross-platform Laya CLI and HTTP/Playground server (CUDA, WebGPU, Multi-ISA CPU, Hybrid, Multi-LoRA)"
+
+[lib]
+name = "laya_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "laya-server"
+path = "src/main.rs"
+
+[features]
+default = ["cpu", "wgpu", "embed-playground"]
+cpu = ["dep:laya-cpu"]
+wgpu = ["dep:laya-wgpu"]
+cuda = ["dep:laya-cuda"]
+embed-playground = []
+download = ["dep:ureq"]
+
+[dependencies]
+arc-swap = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+bytemuck = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+half = "2"
+http = "1"
+http-body-util = "0.1"
+indexmap = "2"
+laya-core = { path = "../laya-core" }
+laya-cpu = { path = "../laya-cpu", optional = true }
+laya-cuda = { path = "../laya-cuda", optional = true }
+laya-wgpu = { path = "../laya-wgpu", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "process", "io-util", "io-std"] }
+ureq = { version = "3", optional = true }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tempfile = "3"
