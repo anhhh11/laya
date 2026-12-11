@@ -278,6 +278,44 @@ pub fn resolve_default_loras_dir(
     None
 }
 
+/// Hardware-aware Tier-2 checkpoint auto-selection (`--model auto` / `--preload auto` /
+/// `--default-model auto` / `doctor`):
+/// - **CUDA GPU (`cuda` / `hybrid`)** -> full 22-layer `multilingual` (~3.3 ms FP16 on Tensor Cores).
+/// - **Android mobile or `<= 4`-core CPU without GPU** -> prefers `multilingual-l7` (7L, ~3x faster)
+///   -> `multilingual-l13` -> `multilingual`.
+/// - **Desktop CPU (`>= 6` cores) or Integrated WebGPU** -> prefers `multilingual-l13` (13L, ~1.7x
+///   faster, ~96%+ quality) -> `multilingual`.
+pub fn resolve_hardware_auto_model(
+    device_spec: &str,
+    host: &crate::backends::HostBackendsSummary,
+    discovered: &std::collections::HashMap<String, PathBuf>,
+) -> String {
+    let dev = device_spec.trim().to_ascii_lowercase();
+    let effective_dev = if dev.is_empty() || dev == "auto" {
+        host.recommended_device.as_str()
+    } else {
+        dev.as_str()
+    };
+    let is_cuda = effective_dev.starts_with("cuda") || effective_dev == "hybrid";
+    let is_mobile_or_edge = host.hardware.os.eq_ignore_ascii_case("android")
+        || (effective_dev == "cpu" && host.hardware.physical_cores <= 4);
+
+    let candidates: &[&str] = if is_cuda {
+        &["multilingual", "multilingual-l13", "multilingual-l7"]
+    } else if is_mobile_or_edge {
+        &["multilingual-l7", "multilingual-l13", "multilingual"]
+    } else {
+        &["multilingual-l13", "multilingual", "multilingual-l7"]
+    };
+
+    for &name in candidates {
+        if discovered.contains_key(name) {
+            return name.to_string();
+        }
+    }
+    "multilingual".to_string()
+}
+
 pub fn parse_threads_spec(raw: &str) -> Result<Option<usize>> {
     let t = raw.trim().to_ascii_lowercase();
     if t.is_empty() || t == "auto" || t == "0" {
@@ -387,6 +425,7 @@ pub fn run_doctor(args: &DoctorArgs) -> Result<Value> {
         )));
     }
 
+    let recommended_model = resolve_hardware_auto_model(&args.device, &host, &ckpts);
     let report = json!({
         "status": "ok",
         "os": host.hardware.os,
@@ -405,6 +444,7 @@ pub fn run_doctor(args: &DoctorArgs) -> Result<Value> {
             "device": host.recommended_device,
             "quant": host.recommended_quant,
             "threads": host.hardware.physical_cores,
+            "model": recommended_model,
         },
         "models_dir": models_dir.as_ref().map(|p| p.display().to_string()),
         "checkpoints": ckpt_checks,
@@ -481,8 +521,8 @@ pub fn run_doctor(args: &DoctorArgs) -> Result<Value> {
             selftest_ms
         );
         println!(
-            "Recommended: --device {} --quant {} --threads {}",
-            host.recommended_device, host.recommended_quant, host.hardware.physical_cores
+            "Recommended: --device {} --quant {} --threads {} --model {}",
+            host.recommended_device, host.recommended_quant, host.hardware.physical_cores, recommended_model
         );
     }
 
@@ -915,8 +955,20 @@ pub async fn run_predict(args: &PredictArgs) -> Result<Value> {
 
     let quant = args.quant.parse::<QuantFormat>()?;
     let threads = parse_threads_spec(&args.threads)?;
+    let models_dir = resolve_default_models_dir(args.models_dir.clone());
+    let effective_model = match args.model.as_deref().map(str::trim) {
+        Some(m) if m.eq_ignore_ascii_case("auto") => {
+            let host = discover_host_backends();
+            let disc = discover_checkpoints(models_dir.as_deref());
+            Some(resolve_hardware_auto_model(&args.device, &host, &disc))
+        }
+        other => other.map(str::to_string),
+    };
+    let default_model = effective_model
+        .clone()
+        .unwrap_or_else(|| "multilingual".into());
     let mgr_cfg = ManagerConfig {
-        models_dir: resolve_default_models_dir(args.models_dir.clone()),
+        models_dir,
         loras_dir: args.loras_dir.clone(),
         default_device: args.device.clone(),
         default_quant: quant,
@@ -927,7 +979,7 @@ pub async fn run_predict(args: &PredictArgs) -> Result<Value> {
         max_loaded: 2,
         idle_unload_secs: 0,
         question_cache_size: 256,
-        default_model: "multilingual".into(),
+        default_model,
         auto_task_detection: false,
         jev_strict: args.jev_strict,
     };
@@ -947,7 +999,7 @@ pub async fn run_predict(args: &PredictArgs) -> Result<Value> {
         .submit_single(
             state_val,
             questions_val,
-            args.model.as_deref(),
+            effective_model.as_deref(),
             None,
             args.lang.as_deref(),
             None,
@@ -970,7 +1022,27 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let quant = args.quant.parse::<QuantFormat>()?;
     let threads = parse_threads_spec(&args.threads)?;
-    let preload_is_default = args.preload.trim().eq_ignore_ascii_case("multilingual");
+    let needs_auto_model = args.default_model.trim().eq_ignore_ascii_case("auto")
+        || args.preload.trim().eq_ignore_ascii_case("auto");
+    let auto_tier2_model = if needs_auto_model {
+        let host = discover_host_backends();
+        let disc = discover_checkpoints(models_dir.as_deref());
+        Some(resolve_hardware_auto_model(&args.device, &host, &disc))
+    } else {
+        None
+    };
+    let effective_default_model = if args.default_model.trim().eq_ignore_ascii_case("auto") {
+        auto_tier2_model.clone().unwrap_or_else(|| "multilingual".into())
+    } else {
+        args.default_model.clone()
+    };
+    let effective_preload = if args.preload.trim().eq_ignore_ascii_case("auto") {
+        auto_tier2_model.unwrap_or_else(|| "multilingual".into())
+    } else {
+        args.preload.clone()
+    };
+    let preload_is_default = args.preload.trim().eq_ignore_ascii_case("multilingual")
+        || args.preload.trim().eq_ignore_ascii_case("auto");
 
     let loras_dir = resolve_default_loras_dir(args.loras_dir.clone(), models_dir.as_deref());
     let mgr_cfg = ManagerConfig {
@@ -979,13 +1051,13 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         default_device: args.device.clone(),
         default_quant: quant,
         threads,
-        preload_spec: args.preload.clone(),
+        preload_spec: effective_preload,
         preload_graceful_if_missing: preload_is_default,
         lazy_auto_load: args.lazy_auto_load,
         max_loaded: args.max_loaded,
         idle_unload_secs: args.idle_unload_secs,
         question_cache_size: args.question_cache_size,
-        default_model: args.default_model.clone(),
+        default_model: effective_default_model,
         auto_task_detection: args.auto_task_detection,
         jev_strict: args.jev_strict,
     };
@@ -1349,4 +1421,73 @@ pub fn run_export_skill(args: &ExportSkillArgs) -> Result<Value> {
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tier2_auto_tests {
+    use super::*;
+    use crate::backends::HostBackendsSummary;
+    use laya_core::{HardwareReport, SimdTier};
+    use std::collections::HashMap;
+
+    fn mock_host(os: &str, physical_cores: usize, rec_dev: &str) -> HostBackendsSummary {
+        HostBackendsSummary {
+            hardware: HardwareReport {
+                os: os.to_string(),
+                arch: if os == "android" { "aarch64" } else { "x86_64" }.to_string(),
+                cpu_model: "mock".to_string(),
+                simd_tier: SimdTier::Scalar,
+                logical_cores: physical_cores,
+                physical_cores,
+                performance_core_ids: (0..physical_cores).collect(),
+                recommended_threads: physical_cores,
+                total_ram_bytes: 8 * 1024 * 1024 * 1024,
+                available_ram_bytes: 4 * 1024 * 1024 * 1024,
+                cuda_devices: vec![],
+            },
+            wgpu_adapters: vec![],
+            available_backends: vec![rec_dev.to_string()],
+            recommended_device: rec_dev.to_string(),
+            recommended_quant: if rec_dev == "cuda" { "fp16" } else { "q8_0" }.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_hardware_auto_tier2_selection() {
+        let mut all = HashMap::new();
+        all.insert("multilingual".to_string(), PathBuf::from("/m/22"));
+        all.insert("multilingual-l13".to_string(), PathBuf::from("/m/13"));
+        all.insert("multilingual-l7".to_string(), PathBuf::from("/m/7"));
+
+        // CUDA -> full 22L multilingual
+        assert_eq!(
+            resolve_hardware_auto_model("auto", &mock_host("linux", 14, "cuda"), &all),
+            "multilingual"
+        );
+        // Desktop 6-core CPU / WebGPU -> 13L Bekko pruned model
+        assert_eq!(
+            resolve_hardware_auto_model("auto", &mock_host("linux", 6, "cpu"), &all),
+            "multilingual-l13"
+        );
+        assert_eq!(
+            resolve_hardware_auto_model("auto", &mock_host("linux", 4, "webgpu"), &all),
+            "multilingual-l13"
+        );
+        // Android mobile & 4-core CPU-only edge -> 7L ultra-fast pruned model
+        assert_eq!(
+            resolve_hardware_auto_model("auto", &mock_host("android", 4, "cpu"), &all),
+            "multilingual-l7"
+        );
+        assert_eq!(
+            resolve_hardware_auto_model("auto", &mock_host("linux", 4, "cpu"), &all),
+            "multilingual-l7"
+        );
+        // Graceful fallback when pruned checkpoints are absent
+        let mut base_only = HashMap::new();
+        base_only.insert("multilingual".to_string(), PathBuf::from("/m/22"));
+        assert_eq!(
+            resolve_hardware_auto_model("auto", &mock_host("android", 4, "cpu"), &base_only),
+            "multilingual"
+        );
+    }
 }
