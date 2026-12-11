@@ -18,6 +18,17 @@ and `fast`; omitting it preserves both flags' existing behaviour.
   CPU support. Set `LAYA_COMPILE_WARMUP=0` to defer backend warmup and `LAYA_INDUCTOR_CACHE_DIR`
   to choose its cache directory (default `~/.cache/laya/inductor`).
 - `tilelang`: an adapter around the current fast path, using the agent's bf16 or fp16 dtype.
+- `triton`: fused Triton + zero-copy CUTLASS SDPA + cuBLAS + static CUDA graphs backend with
+  selective last-head-layer evaluation, fused in-graph post-head scoring (`scorer`, confidence
+  entropy/top-2 features, `act_head`, and action softmax), single-transfer pinned H2D/D2H
+  `forward_probs`, a shared per-GPU CUDA graph memory pool across loaded models, and optional FP32
+  weight offloading (`laya/fast_triton.py`). On Turing (`sm_75`) GPUs it enables FP16-accumulated
+  dense Tensor Core GEMMs by default while keeping attention, softmax, norms, and the residual
+  stream in FP32; set `LAYA_FP16_ACCUM=0` to force FP32 accumulation. Set `LAYA_QUANT` (`auto`,
+  `fp16`, or `w8a16`; default `auto` -> `fp16`) to opt into symmetric per-channel INT8 weight-only
+  quantization (`LAYA_QUANT=w8a16`), halving resident linear weight VRAM with Split-K WMMA for
+  small batches and fast Triton INT8 dequantization for large batches. Set `LAYA_QUESTION_CACHE_SIZE`
+  (e.g. `4096`) to enable an opt-in cross-request bounded LRU cache for tokenized question heads.
 - `auto`: TileLang on CUDA with a supported ModernBERT encoder and dtype when TileLang is
   installed, otherwise compile on CUDA; eager on other devices. One check comes before the device:
   a checkpoint on the parallel option layout (`Agent.parallel_options`, set by `option_layout` in

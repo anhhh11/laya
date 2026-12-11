@@ -22,7 +22,9 @@ laya-serve            # http://0.0.0.0:8000
 
 The same entry point runs embedded in any ASGI server: `laya.serve.create_app()` builds the FastAPI
 app, optionally with a `Router` you inject (`create_app(router)`) instead of one built from the
-environment.
+environment. When `orjson` is installed in the server environment, `laya-serve` uses it
+automatically for JSON request parsing and response serialization, falling back to the standard
+library `json` module otherwise.
 
 ## Configuration
 
@@ -34,7 +36,11 @@ Everything is environment variables, so one image serves a laptop dev run and a 
 | `LAYA_PORT` | bind port | `8000` |
 | `LAYA_ROOT_PATH` | public URL prefix when served behind a reverse proxy | empty |
 | `LAYA_DEVICE` | torch device for every checkpoint | auto |
+| `LAYA_DEVICES` | comma list of devices for parallel multi-GPU replicas (e.g. `cuda:0,cuda:1`); overrides `LAYA_DEVICE` when set | none |
+| `LAYA_BACKEND` | inference backend (`auto`, `triton`, `tilelang`, `compile`, `eager`) | none |
 | `LAYA_PRELOAD` | build the checkpoints at startup, not lazily | `1` |
+| `LAYA_WARMUP` | warm up preloaded checkpoints at startup (captures CUDA graphs before the first request) | `0` |
+| `LAYA_MICROBATCH_MS` | adaptive dynamic micro-batching window in milliseconds for concurrent `/v1/systemone` calls (`0` disables it) | `0` |
 | `LAYA_MODELS` | comma list to preload (`english,multilingual,typed-decisions`); empty = all | all |
 | `LAYA_THREADS` | cap torch intra-op threads on CPU; keep it <= physical cores -- oversubscribing logical cores is a large regression | torch default |
 | `LAYA_AUTO_TASK` | auto-route to the typed-decisions checkpoint | `0` |
