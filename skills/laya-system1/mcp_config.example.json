@@ -1,0 +1,29 @@
+{
+  "mcpServers": {
+    "laya-http": {
+      "url": "http://127.0.0.1:7885/mcp",
+      "headers": {}
+    },
+    "laya-stdio-remote": {
+      "command": "laya-server",
+      "args": [
+        "mcp",
+        "--remote",
+        "http://127.0.0.1:7885"
+      ],
+      "env": {
+        "LAYA_URL": "http://127.0.0.1:7885"
+      }
+    },
+    "laya-stdio-local": {
+      "command": "laya-server",
+      "args": [
+        "mcp",
+        "--models-dir",
+        "/opt/laya/models",
+        "--device",
+        "auto"
+      ]
+    }
+  }
+}
