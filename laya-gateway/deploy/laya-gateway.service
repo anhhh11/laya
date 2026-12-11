@@ -1,0 +1,26 @@
+[Unit]
+Description=Laya Rust Multi-GPU Gateway & Adaptive Micro-Batcher (0.0.0.0:7885)
+After=network-online.target laya-worker-gpu0.service laya-worker-gpu1.service
+Wants=network-online.target laya-worker-gpu0.service laya-worker-gpu1.service
+
+[Service]
+Type=simple
+User=pc
+Group=pc
+WorkingDirectory=/opt/laya/laya-gateway
+EnvironmentFile=-/opt/laya/laya-gateway/deploy/laya-gateway.env
+Environment="LAYA_GATEWAY_HOST=0.0.0.0"
+Environment="LAYA_GATEWAY_PORT=7885"
+Environment="LAYA_WORKERS=http://127.0.0.1:7886,http://127.0.0.1:7887"
+Environment="LAYA_GATEWAY_MICROBATCH_MS=1.5"
+Environment="LAYA_GATEWAY_MAX_BATCH=16"
+Environment="LAYA_GATEWAY_MAX_CONCURRENT=128"
+ExecStart=/opt/laya/laya-gateway/target/release/laya-gateway
+Restart=always
+RestartSec=1
+TimeoutStartSec=30
+TimeoutStopSec=15
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

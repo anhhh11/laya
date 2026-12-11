@@ -1,0 +1,12 @@
+[Unit]
+Description=Set Xeon CPU frequency scaling governor to performance for low-latency inference
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash /opt/laya/laya-gateway/deploy/set-cpu-governor.sh performance
+ExecStop=/bin/bash /opt/laya/laya-gateway/deploy/set-cpu-governor.sh schedutil
+
+[Install]
+WantedBy=multi-user.target

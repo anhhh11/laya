@@ -1,0 +1,32 @@
+[package]
+name = "laya-gateway"
+version = "0.1.0"
+edition = "2024"
+description = "High-throughput Axum/Hyper multi-GPU gateway and per-model adaptive micro-batcher for Laya"
+license = "Apache-2.0"
+
+[lib]
+name = "laya_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "laya-gateway"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+unicode-general-category = "1.1.0"
+unicode-normalization = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
