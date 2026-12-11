@@ -613,3 +613,103 @@ fn test_real_checkpoint_golden_parity_if_present() {
         );
     }
 }
+
+#[test]
+fn test_tiled_q4_0_simd_parity_across_shapes() {
+    use laya_core::{SimdTier, quantize_q4_0};
+    use laya_cpu::simd::{
+        Q8ActBuffer, Q_BLOCK, gemm_q4_0_range, is_tier_supported_on_host, quantize_act_row_q8,
+    };
+
+    let mut tiers = vec![SimdTier::Scalar];
+    for t in [
+        SimdTier::Sse42,
+        SimdTier::Avx2Fma,
+        SimdTier::AvxVnni,
+        SimdTier::Arm64DotProd,
+    ] {
+        if is_tier_supported_on_host(t) {
+            tiers.push(t);
+        }
+    }
+
+    for &(m, n, k) in &[
+        (1, 1, 32),
+        (2, 3, 64),
+        (3, 4, 96),
+        (4, 5, 64),
+        (7, 11, 96),
+        (13, 19, 128),
+    ] {
+        let mut x = vec![0.0f32; m * k];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.23).sin() * 1.4 - 0.15;
+        }
+        let mut w = vec![0.0f32; n * k];
+        for (i, v) in w.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.17).cos() * 0.8 + 0.05;
+        }
+        let bias: Vec<f32> = (0..n).map(|j| (j as f32) * 0.03 - 0.1).collect();
+        let q4 = quantize_q4_0(&w, n, k);
+        let mut act = Q8ActBuffer::default();
+        act.ensure(m, q4.blocks_per_row);
+        let row_q_stride = q4.blocks_per_row * Q_BLOCK;
+        for r in 0..m {
+            quantize_act_row_q8(
+                &x[r * k..(r + 1) * k],
+                k,
+                &mut act.qs[r * row_q_stride..(r + 1) * row_q_stride],
+                &mut act.scales[r * q4.blocks_per_row..(r + 1) * q4.blocks_per_row],
+                &mut act.sums[r * q4.blocks_per_row..(r + 1) * q4.blocks_per_row],
+                SimdTier::Scalar,
+            );
+        }
+
+        let mut ref_out = vec![0.0f32; m * n];
+        gemm_q4_0_range(
+            &act,
+            0,
+            m,
+            &q4.qs_packed,
+            &q4.scales,
+            q4.blocks_per_row,
+            Some(&bias),
+            false,
+            0,
+            n,
+            &mut ref_out,
+            n,
+            0,
+            SimdTier::Scalar,
+        );
+
+        for &tier in &tiers[1..] {
+            let mut got = vec![0.0f32; m * n];
+            gemm_q4_0_range(
+                &act,
+                0,
+                m,
+                &q4.qs_packed,
+                &q4.scales,
+                q4.blocks_per_row,
+                Some(&bias),
+                false,
+                0,
+                n,
+                &mut got,
+                n,
+                0,
+                tier,
+            );
+            let max_diff = ref_out
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-3,
+                "Q4_0 {tier:?} mismatch on ({m}x{k})x({n}x{k}): max_diff={max_diff}"
+            );
+        }
+    }
+}

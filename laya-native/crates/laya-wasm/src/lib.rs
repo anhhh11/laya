@@ -9,7 +9,8 @@ use laya_core::{
     AdapterRegistry, AgentConfig, BuiltSequence, CheckpointConfig, ForwardBatch, HfTokenizer,
     LayaBackend, LayaError, LayaModelWeights, LayaTokenizer, LoraAdapter, MinConfidenceSpec,
     PythonJson, QuantFormat, QuestionHeadCache, QuestionSet, QuestionType, SafeTensorsArchive,
-    SequenceBuilder, collate_sequences, decode_question_answer, split_model_and_adapter,
+    SequenceBuilder, collate_sequences, decode_question_answer, deduplicate_sequences,
+    split_model_and_adapter,
 };
 use laya_wgpu::WgpuBackend;
 use serde::{Deserialize, Serialize};
@@ -112,7 +113,9 @@ pub fn resolve_or_infer_config(
     let enc_bytes = if !config_json.trim().is_empty() {
         config_json.as_bytes().to_vec()
     } else {
-        let emb_info = archive.info("encoder.embeddings.tok_embeddings.weight")?;
+        let emb_info = archive
+            .info("encoder.embeddings.tok_embeddings.weight")
+            .or_else(|_| archive.info("encoder.embeddings.tok_embeddings.weight.q8_row_qs"))?;
         if emb_info.shape.len() != 2 {
             return Err(LayaError::Config(
                 "cannot infer encoder config: tok_embeddings is not 2D".into(),
@@ -120,8 +123,13 @@ pub fn resolve_or_infer_config(
         }
         let vocab_size = emb_info.shape[0];
         let hidden_size = emb_info.shape[1];
-        let wi_info = archive.info("encoder.layers.0.mlp.Wi.weight")?;
-        let intermediate_size = wi_info.shape[0] / 2;
+        let wi_rows = if let Ok(wi_info) = archive.info("encoder.layers.0.mlp.Wi.weight") {
+            wi_info.shape[0]
+        } else {
+            let raw = archive.raw_bytes("encoder.layers.0.mlp.Wi.weight.orig_shape")?;
+            u64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8])) as usize
+        };
+        let intermediate_size = wi_rows / 2;
         let mut num_layers = 0usize;
         while archive.contains(&format!("encoder.layers.{num_layers}.attn.Wqkv.weight"))
             || archive.contains(&format!("encoder.layers.{num_layers}.attn.Wqkv.weight.orig_shape"))
@@ -156,6 +164,7 @@ pub fn resolve_or_infer_config(
         }
         let emb_v = archive
             .info("encoder.embeddings.tok_embeddings.weight")
+            .or_else(|_| archive.info("encoder.embeddings.tok_embeddings.weight.q8_row_qs"))
             .map(|i| i.shape[0])
             .unwrap_or(50368);
         let default_max_len = if emb_v >= 200_000 { 1024 } else { 512 };
@@ -610,7 +619,16 @@ impl LayaBrowserEngine {
             )?);
         }
 
-        let collated = collate_sequences(&sequences, pad_id);
+        let (unique_indices, row_to_unique) = deduplicate_sequences(&sequences);
+        let collated = if unique_indices.len() == sequences.len() {
+            collate_sequences(&sequences, pad_id)
+        } else {
+            let unique_seqs: Vec<BuiltSequence> = unique_indices
+                .iter()
+                .map(|&idx| sequences[idx].clone())
+                .collect();
+            collate_sequences(&unique_seqs, pad_id)
+        };
         let fwd_batch = ForwardBatch {
             input_ids: &collated.input_ids,
             lens: &collated.lens,
@@ -635,6 +653,7 @@ impl LayaBrowserEngine {
         let mut low_conf_qids: Vec<String> = Vec::new();
 
         for (q_idx, &(qid, q, _)) in heads.iter().enumerate() {
+            let u_row = row_to_unique[q_idx];
             let seq = &sequences[q_idx];
             input_tokens += seq.ids.len() as u32;
             state_tokens = seq.state_tokens;
@@ -643,8 +662,8 @@ impl LayaBrowserEngine {
                 truncated_qids.push(qid.to_string());
             }
 
-            let lg_row = &fwd_out.logits[q_idx * num_k..(q_idx + 1) * num_k];
-            let act_prob = fwd_out.act_probs[q_idx * 2];
+            let lg_row = &fwd_out.logits[u_row * num_k..(u_row + 1) * num_k];
+            let act_prob = fwd_out.act_probs[u_row * 2];
             let temp = effective_temp(
                 &self.config.agent,
                 adapter_ref,

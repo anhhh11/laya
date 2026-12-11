@@ -9,7 +9,7 @@ use crate::lang::RouteDecision;
 use crate::lora::LoraAdapter;
 use crate::sequence::{
     BuiltSequence, PythonJson, Question, QuestionHeadCache, QuestionSet, QuestionType,
-    SequenceBuilder, collate_sequences,
+    SequenceBuilder, collate_sequences, deduplicate_sequences,
 };
 use crate::tokenizer::LayaTokenizer;
 use serde::{Deserialize, Serialize};
@@ -410,7 +410,16 @@ impl ModelRunner {
             }
         }
 
-        let collated = collate_sequences(&sequences, pad_id);
+        let (unique_indices, row_to_unique) = deduplicate_sequences(&sequences);
+        let collated = if unique_indices.len() == sequences.len() {
+            collate_sequences(&sequences, pad_id)
+        } else {
+            let unique_seqs: Vec<BuiltSequence> = unique_indices
+                .iter()
+                .map(|&idx| sequences[idx].clone())
+                .collect();
+            collate_sequences(&unique_seqs, pad_id)
+        };
         let fwd_batch = ForwardBatch {
             input_ids: &collated.input_ids,
             lens: &collated.lens,
@@ -437,6 +446,7 @@ impl ModelRunner {
 
             for (q_idx, &(qid, q, _)) in heads.iter().enumerate() {
                 let row = s_idx * q_count + q_idx;
+                let u_row = row_to_unique[row];
                 let seq = &sequences[row];
                 input_tokens += seq.ids.len() as u32;
                 state_tokens = seq.state_tokens;
@@ -445,8 +455,8 @@ impl ModelRunner {
                     truncated_qids.push(qid.to_string());
                 }
 
-                let lg_row = &fwd_out.logits[row * num_k..(row + 1) * num_k];
-                let act_prob = fwd_out.act_probs[row * 2];
+                let lg_row = &fwd_out.logits[u_row * num_k..(u_row + 1) * num_k];
+                let act_prob = fwd_out.act_probs[u_row * 2];
                 let temp = resolve_effective_temperature(
                     &self.config.agent,
                     adapter,

@@ -1261,6 +1261,13 @@ pub fn gemm_q4_0_range(
     }
     match tier {
         #[cfg(target_arch = "x86_64")]
+        SimdTier::AvxVnni if is_tier_supported_on_host(SimdTier::AvxVnni) => unsafe {
+            gemm_q4_0_avxvnni(
+                act, m_start, m_rows, w_packed, w_scales, blocks_per_row, bias, relu,
+                n_start, n_end, out, out_stride, out_col_offset,
+            );
+        },
+        #[cfg(target_arch = "x86_64")]
         SimdTier::AvxVnni | SimdTier::Avx2Fma if is_tier_supported_on_host(SimdTier::Avx2Fma) => unsafe {
             gemm_q4_0_avx2(
                 act, m_start, m_rows, w_packed, w_scales, blocks_per_row, bias, relu,
@@ -1336,6 +1343,46 @@ fn gemm_q4_0_scalar(
     }
 }
 
+/// Precompute `xbias[ml * bpr + b] = (xsum[m, b] * 8) as f32 * xs[m, b]` once for an `M`-tile so
+/// unsigned-weight Q4_0 GEMM (`w_u = q + 8 in 0..15`) computes the `-8 * sum(x) * dw * dx` offset
+/// via a tiny vectorized post-loop dot product — zero extra register pressure inside the hot
+/// `MR x NR` inner `b` loop!
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn build_q4_xbias_tile(
+    act: &Q8ActBuffer,
+    m_start: usize,
+    m_tile: usize,
+    m_tile_end: usize,
+    blocks_per_row: usize,
+    buf: &mut Vec<f32>,
+) {
+    let rows = m_tile_end - m_tile;
+    buf.resize(rows * blocks_per_row, 0.0);
+    for r in 0..rows {
+        let m0 = m_start + m_tile + r;
+        let xs = &act.scales[m0 * blocks_per_row..(m0 + 1) * blocks_per_row];
+        let xsum = &act.sums[m0 * blocks_per_row..(m0 + 1) * blocks_per_row];
+        let dst = &mut buf[r * blocks_per_row..(r + 1) * blocks_per_row];
+        for b in 0..blocks_per_row {
+            dst[b] = ((xsum[b] * 8) as f32) * xs[b];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn unpack_q4_u8_avx2(wp_b: *const u8, mask_lo: core::arch::x86_64::__m128i) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    unsafe {
+        let raw16 = _mm_loadu_si128(wp_b as *const __m128i);
+        let lo = _mm_and_si128(raw16, mask_lo);
+        let hi = _mm_and_si128(_mm_srli_epi16(raw16, 4), mask_lo);
+        _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi))
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -1360,34 +1407,332 @@ unsafe fn gemm_q4_0_avx2(
         let ones16 = _mm256_set1_epi16(1);
         let row_q_stride = blocks_per_row * Q_BLOCK;
         let row_p_stride = blocks_per_row * 16;
+        const M_TILE: usize = 256;
+        let mut xbias_tile = Vec::<f32>::new();
 
-        for ml in 0..m_rows {
-            let m0 = m_start + ml;
-            let xq = act.qs.as_ptr().add(m0 * row_q_stride);
-            let xs = act.scales.as_ptr().add(m0 * blocks_per_row);
-            let xsum = act.sums.as_ptr().add(m0 * blocks_per_row);
-            for n in n_start..n_end {
+        // Register-blocked MR=3 x NR=4 microkernel (12 `ymm` f32 accumulators):
+        // unpacks each Q4_0 weight block ONCE into unsigned [0..15] (`w_u`) and reuses it across
+        // 3 token rows with ZERO `abs`/`sign` instructions (fewer ops/MAC than `gemm_q8_0_avx2`)!
+        for m_tile in (0..m_rows).step_by(M_TILE) {
+            let m_tile_end = (m_tile + M_TILE).min(m_rows);
+            build_q4_xbias_tile(act, m_start, m_tile, m_tile_end, blocks_per_row, &mut xbias_tile);
+            let mut n = n_start;
+
+            while n + 4 <= n_end {
+                let wp0 = w_packed.as_ptr().add(n * row_p_stride);
+                let wp1 = wp0.add(row_p_stride);
+                let wp2 = wp1.add(row_p_stride);
+                let wp3 = wp2.add(row_p_stride);
+                let ws0 = w_scales.as_ptr().add(n * blocks_per_row);
+                let ws1 = ws0.add(blocks_per_row);
+                let ws2 = ws1.add(blocks_per_row);
+                let ws3 = ws2.add(blocks_per_row);
+
+                let mut ml = m_tile;
+                while ml + 3 <= m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq0 = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xq1 = xq0.add(row_q_stride);
+                    let xq2 = xq1.add(row_q_stride);
+                    let xs0 = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let xs1 = xs0.add(blocks_per_row);
+                    let xs2 = xs1.add(blocks_per_row);
+
+                    let mut c00 = _mm256_setzero_ps();
+                    let mut c01 = _mm256_setzero_ps();
+                    let mut c02 = _mm256_setzero_ps();
+                    let mut c03 = _mm256_setzero_ps();
+                    let mut c10 = _mm256_setzero_ps();
+                    let mut c11 = _mm256_setzero_ps();
+                    let mut c12 = _mm256_setzero_ps();
+                    let mut c13 = _mm256_setzero_ps();
+                    let mut c20 = _mm256_setzero_ps();
+                    let mut c21 = _mm256_setzero_ps();
+                    let mut c22 = _mm256_setzero_ps();
+                    let mut c23 = _mm256_setzero_ps();
+
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+                        let p_off = b * 16;
+                        let xv0 = _mm256_loadu_si256(xq0.add(q_off) as *const __m256i);
+                        let xv1 = _mm256_loadu_si256(xq1.add(q_off) as *const __m256i);
+                        let xv2 = _mm256_loadu_si256(xq2.add(q_off) as *const __m256i);
+                        let dx0 = *xs0.add(b);
+                        let dx1 = *xs1.add(b);
+                        let dx2 = *xs2.add(b);
+
+                        macro_rules! step_col {
+                            ($wp:expr, $ws:expr, $a0:ident, $a1:ident, $a2:ident) => {{
+                                let w_u = unpack_q4_u8_avx2($wp.add(p_off), mask_lo);
+                                let dw = *$ws.add(b);
+                                let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, xv0), ones16);
+                                $a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(dw * dx0), $a0);
+                                let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, xv1), ones16);
+                                $a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(dw * dx1), $a1);
+                                let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, xv2), ones16);
+                                $a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p2), _mm256_set1_ps(dw * dx2), $a2);
+                            }};
+                        }
+                        step_col!(wp0, ws0, c00, c10, c20);
+                        step_col!(wp1, ws1, c01, c11, c21);
+                        step_col!(wp2, ws2, c02, c12, c22);
+                        step_col!(wp3, ws3, c03, c13, c23);
+                    }
+
+                    let xb0 = xbias_tile.as_ptr().add((ml - m_tile) * blocks_per_row);
+                    let xb1 = xb0.add(blocks_per_row);
+                    let xb2 = xb1.add(blocks_per_row);
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    let o1 = o0.add(out_stride);
+                    let o2 = o1.add(out_stride);
+
+                    *o0 = finish_epilogue(hsum256_ps(c00) - dot_f32_avx2(ws0, xb0, blocks_per_row), bias, n, relu);
+                    *o0.add(1) = finish_epilogue(hsum256_ps(c01) - dot_f32_avx2(ws1, xb0, blocks_per_row), bias, n + 1, relu);
+                    *o0.add(2) = finish_epilogue(hsum256_ps(c02) - dot_f32_avx2(ws2, xb0, blocks_per_row), bias, n + 2, relu);
+                    *o0.add(3) = finish_epilogue(hsum256_ps(c03) - dot_f32_avx2(ws3, xb0, blocks_per_row), bias, n + 3, relu);
+
+                    *o1 = finish_epilogue(hsum256_ps(c10) - dot_f32_avx2(ws0, xb1, blocks_per_row), bias, n, relu);
+                    *o1.add(1) = finish_epilogue(hsum256_ps(c11) - dot_f32_avx2(ws1, xb1, blocks_per_row), bias, n + 1, relu);
+                    *o1.add(2) = finish_epilogue(hsum256_ps(c12) - dot_f32_avx2(ws2, xb1, blocks_per_row), bias, n + 2, relu);
+                    *o1.add(3) = finish_epilogue(hsum256_ps(c13) - dot_f32_avx2(ws3, xb1, blocks_per_row), bias, n + 3, relu);
+
+                    *o2 = finish_epilogue(hsum256_ps(c20) - dot_f32_avx2(ws0, xb2, blocks_per_row), bias, n, relu);
+                    *o2.add(1) = finish_epilogue(hsum256_ps(c21) - dot_f32_avx2(ws1, xb2, blocks_per_row), bias, n + 1, relu);
+                    *o2.add(2) = finish_epilogue(hsum256_ps(c22) - dot_f32_avx2(ws2, xb2, blocks_per_row), bias, n + 2, relu);
+                    *o2.add(3) = finish_epilogue(hsum256_ps(c23) - dot_f32_avx2(ws3, xb2, blocks_per_row), bias, n + 3, relu);
+                    ml += 3;
+                }
+
+                while ml < m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq0 = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xs0 = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let mut c0 = _mm256_setzero_ps();
+                    let mut c1 = _mm256_setzero_ps();
+                    let mut c2 = _mm256_setzero_ps();
+                    let mut c3 = _mm256_setzero_ps();
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+                        let p_off = b * 16;
+                        let xv = _mm256_loadu_si256(xq0.add(q_off) as *const __m256i);
+                        let dx = *xs0.add(b);
+                        macro_rules! step1 {
+                            ($wp:expr, $ws:expr, $acc:ident) => {{
+                                let w_u = unpack_q4_u8_avx2($wp.add(p_off), mask_lo);
+                                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, xv), ones16);
+                                $acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(*$ws.add(b) * dx), $acc);
+                            }};
+                        }
+                        step1!(wp0, ws0, c0);
+                        step1!(wp1, ws1, c1);
+                        step1!(wp2, ws2, c2);
+                        step1!(wp3, ws3, c3);
+                    }
+                    let xb0 = xbias_tile.as_ptr().add((ml - m_tile) * blocks_per_row);
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    *o0 = finish_epilogue(hsum256_ps(c0) - dot_f32_avx2(ws0, xb0, blocks_per_row), bias, n, relu);
+                    *o0.add(1) = finish_epilogue(hsum256_ps(c1) - dot_f32_avx2(ws1, xb0, blocks_per_row), bias, n + 1, relu);
+                    *o0.add(2) = finish_epilogue(hsum256_ps(c2) - dot_f32_avx2(ws2, xb0, blocks_per_row), bias, n + 2, relu);
+                    *o0.add(3) = finish_epilogue(hsum256_ps(c3) - dot_f32_avx2(ws3, xb0, blocks_per_row), bias, n + 3, relu);
+                    ml += 1;
+                }
+                n += 4;
+            }
+
+            while n < n_end {
                 let wp = w_packed.as_ptr().add(n * row_p_stride);
                 let ws = w_scales.as_ptr().add(n * blocks_per_row);
-                let mut acc = _mm256_setzero_ps();
-                let mut corr = 0.0f32;
-                for b in 0..blocks_per_row {
-                    let raw16 = _mm_loadu_si128(wp.add(b * 16) as *const __m128i);
-                    let lo = _mm_and_si128(raw16, mask_lo);
-                    let hi = _mm_and_si128(_mm_srli_epi16(raw16, 4), mask_lo);
-                    // Unpack directly into unsigned [0..15] (`q + 8`), so `_mm256_maddubs_epi16(w_u, x_i8)`
-                    // needs ZERO `abs` or `sign` instructions (max pair sum = 15*127*2 = 3810 << 32767)!
-                    let w_u = _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
-                    let xv = _mm256_loadu_si256(xq.add(b * 32) as *const __m256i);
-                    let p = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, xv), ones16);
-                    let dx = *xs.add(b);
-                    let dw = *ws.add(b);
-                    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(dw * dx), acc);
-                    corr += dw * ((*xsum.add(b) * 8) as f32) * dx;
+                for ml in m_tile..m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xs = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let mut acc = _mm256_setzero_ps();
+                    for b in 0..blocks_per_row {
+                        let w_u = unpack_q4_u8_avx2(wp.add(b * 16), mask_lo);
+                        let xv = _mm256_loadu_si256(xq.add(b * 32) as *const __m256i);
+                        let p = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u, xv), ones16);
+                        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(*ws.add(b) * *xs.add(b)), acc);
+                    }
+                    let xb0 = xbias_tile.as_ptr().add((ml - m_tile) * blocks_per_row);
+                    let col = n - out_col_offset;
+                    *out.get_unchecked_mut(ml * out_stride + col) =
+                        finish_epilogue(hsum256_ps(acc) - dot_f32_avx2(ws, xb0, blocks_per_row), bias, n, relu);
                 }
-                let col = n - out_col_offset;
-                *out.get_unchecked_mut(ml * out_stride + col) =
-                    finish_epilogue(hsum256_ps(acc) - corr, bias, n, relu);
+                n += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avxvnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_q4_0_avxvnni(
+    act: &Q8ActBuffer,
+    m_start: usize,
+    m_rows: usize,
+    w_packed: &[u8],
+    w_scales: &[f32],
+    blocks_per_row: usize,
+    bias: Option<&[f32]>,
+    relu: bool,
+    n_start: usize,
+    n_end: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_col_offset: usize,
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let mask_lo = _mm_set1_epi8(0x0F);
+        let row_q_stride = blocks_per_row * Q_BLOCK;
+        let row_p_stride = blocks_per_row * 16;
+        const M_TILE: usize = 256;
+        let mut xbias_tile = Vec::<f32>::new();
+
+        for m_tile in (0..m_rows).step_by(M_TILE) {
+            let m_tile_end = (m_tile + M_TILE).min(m_rows);
+            build_q4_xbias_tile(act, m_start, m_tile, m_tile_end, blocks_per_row, &mut xbias_tile);
+            let mut n = n_start;
+
+            while n + 4 <= n_end {
+                let wp0 = w_packed.as_ptr().add(n * row_p_stride);
+                let wp1 = wp0.add(row_p_stride);
+                let wp2 = wp1.add(row_p_stride);
+                let wp3 = wp2.add(row_p_stride);
+                let ws0 = w_scales.as_ptr().add(n * blocks_per_row);
+                let ws1 = ws0.add(blocks_per_row);
+                let ws2 = ws1.add(blocks_per_row);
+                let ws3 = ws2.add(blocks_per_row);
+
+                let mut ml = m_tile;
+                while ml + 3 <= m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq0 = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xq1 = xq0.add(row_q_stride);
+                    let xq2 = xq1.add(row_q_stride);
+                    let xs0 = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let xs1 = xs0.add(blocks_per_row);
+                    let xs2 = xs1.add(blocks_per_row);
+
+                    let mut c00 = _mm256_setzero_ps();
+                    let mut c01 = _mm256_setzero_ps();
+                    let mut c02 = _mm256_setzero_ps();
+                    let mut c03 = _mm256_setzero_ps();
+                    let mut c10 = _mm256_setzero_ps();
+                    let mut c11 = _mm256_setzero_ps();
+                    let mut c12 = _mm256_setzero_ps();
+                    let mut c13 = _mm256_setzero_ps();
+                    let mut c20 = _mm256_setzero_ps();
+                    let mut c21 = _mm256_setzero_ps();
+                    let mut c22 = _mm256_setzero_ps();
+                    let mut c23 = _mm256_setzero_ps();
+
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+                        let p_off = b * 16;
+                        let xv0 = _mm256_loadu_si256(xq0.add(q_off) as *const __m256i);
+                        let xv1 = _mm256_loadu_si256(xq1.add(q_off) as *const __m256i);
+                        let xv2 = _mm256_loadu_si256(xq2.add(q_off) as *const __m256i);
+                        let dx0 = *xs0.add(b);
+                        let dx1 = *xs1.add(b);
+                        let dx2 = *xs2.add(b);
+
+                        macro_rules! step_col_vnni {
+                            ($wp:expr, $ws:expr, $a0:ident, $a1:ident, $a2:ident) => {{
+                                let w_u = unpack_q4_u8_avx2($wp.add(p_off), mask_lo);
+                                let dw = *$ws.add(b);
+                                $a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpbusd(w_u, xv0)), _mm256_set1_ps(dw * dx0), $a0);
+                                $a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpbusd(w_u, xv1)), _mm256_set1_ps(dw * dx1), $a1);
+                                $a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpbusd(w_u, xv2)), _mm256_set1_ps(dw * dx2), $a2);
+                            }};
+                        }
+                        step_col_vnni!(wp0, ws0, c00, c10, c20);
+                        step_col_vnni!(wp1, ws1, c01, c11, c21);
+                        step_col_vnni!(wp2, ws2, c02, c12, c22);
+                        step_col_vnni!(wp3, ws3, c03, c13, c23);
+                    }
+
+                    let xb0 = xbias_tile.as_ptr().add((ml - m_tile) * blocks_per_row);
+                    let xb1 = xb0.add(blocks_per_row);
+                    let xb2 = xb1.add(blocks_per_row);
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    let o1 = o0.add(out_stride);
+                    let o2 = o1.add(out_stride);
+
+                    *o0 = finish_epilogue(hsum256_ps(c00) - dot_f32_avx2(ws0, xb0, blocks_per_row), bias, n, relu);
+                    *o0.add(1) = finish_epilogue(hsum256_ps(c01) - dot_f32_avx2(ws1, xb0, blocks_per_row), bias, n + 1, relu);
+                    *o0.add(2) = finish_epilogue(hsum256_ps(c02) - dot_f32_avx2(ws2, xb0, blocks_per_row), bias, n + 2, relu);
+                    *o0.add(3) = finish_epilogue(hsum256_ps(c03) - dot_f32_avx2(ws3, xb0, blocks_per_row), bias, n + 3, relu);
+
+                    *o1 = finish_epilogue(hsum256_ps(c10) - dot_f32_avx2(ws0, xb1, blocks_per_row), bias, n, relu);
+                    *o1.add(1) = finish_epilogue(hsum256_ps(c11) - dot_f32_avx2(ws1, xb1, blocks_per_row), bias, n + 1, relu);
+                    *o1.add(2) = finish_epilogue(hsum256_ps(c12) - dot_f32_avx2(ws2, xb1, blocks_per_row), bias, n + 2, relu);
+                    *o1.add(3) = finish_epilogue(hsum256_ps(c13) - dot_f32_avx2(ws3, xb1, blocks_per_row), bias, n + 3, relu);
+
+                    *o2 = finish_epilogue(hsum256_ps(c20) - dot_f32_avx2(ws0, xb2, blocks_per_row), bias, n, relu);
+                    *o2.add(1) = finish_epilogue(hsum256_ps(c21) - dot_f32_avx2(ws1, xb2, blocks_per_row), bias, n + 1, relu);
+                    *o2.add(2) = finish_epilogue(hsum256_ps(c22) - dot_f32_avx2(ws2, xb2, blocks_per_row), bias, n + 2, relu);
+                    *o2.add(3) = finish_epilogue(hsum256_ps(c23) - dot_f32_avx2(ws3, xb2, blocks_per_row), bias, n + 3, relu);
+                    ml += 3;
+                }
+
+                while ml < m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq0 = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xs0 = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let mut c0 = _mm256_setzero_ps();
+                    let mut c1 = _mm256_setzero_ps();
+                    let mut c2 = _mm256_setzero_ps();
+                    let mut c3 = _mm256_setzero_ps();
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+                        let p_off = b * 16;
+                        let xv = _mm256_loadu_si256(xq0.add(q_off) as *const __m256i);
+                        let dx = *xs0.add(b);
+                        let w0 = unpack_q4_u8_avx2(wp0.add(p_off), mask_lo);
+                        let w1 = unpack_q4_u8_avx2(wp1.add(p_off), mask_lo);
+                        let w2 = unpack_q4_u8_avx2(wp2.add(p_off), mask_lo);
+                        let w3 = unpack_q4_u8_avx2(wp3.add(p_off), mask_lo);
+                        c0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpbusd(w0, xv)), _mm256_set1_ps(*ws0.add(b) * dx), c0);
+                        c1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpbusd(w1, xv)), _mm256_set1_ps(*ws1.add(b) * dx), c1);
+                        c2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpbusd(w2, xv)), _mm256_set1_ps(*ws2.add(b) * dx), c2);
+                        c3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpbusd(w3, xv)), _mm256_set1_ps(*ws3.add(b) * dx), c3);
+                    }
+                    let xb0 = xbias_tile.as_ptr().add((ml - m_tile) * blocks_per_row);
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    *o0 = finish_epilogue(hsum256_ps(c0) - dot_f32_avx2(ws0, xb0, blocks_per_row), bias, n, relu);
+                    *o0.add(1) = finish_epilogue(hsum256_ps(c1) - dot_f32_avx2(ws1, xb0, blocks_per_row), bias, n + 1, relu);
+                    *o0.add(2) = finish_epilogue(hsum256_ps(c2) - dot_f32_avx2(ws2, xb0, blocks_per_row), bias, n + 2, relu);
+                    *o0.add(3) = finish_epilogue(hsum256_ps(c3) - dot_f32_avx2(ws3, xb0, blocks_per_row), bias, n + 3, relu);
+                    ml += 1;
+                }
+                n += 4;
+            }
+
+            while n < n_end {
+                let wp = w_packed.as_ptr().add(n * row_p_stride);
+                let ws = w_scales.as_ptr().add(n * blocks_per_row);
+                for ml in m_tile..m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xs = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let mut acc = _mm256_setzero_ps();
+                    for b in 0..blocks_per_row {
+                        let w_u = unpack_q4_u8_avx2(wp.add(b * 16), mask_lo);
+                        let xv = _mm256_loadu_si256(xq.add(b * 32) as *const __m256i);
+                        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpbusd(w_u, xv)), _mm256_set1_ps(*ws.add(b) * *xs.add(b)), acc);
+                    }
+                    let xb0 = xbias_tile.as_ptr().add((ml - m_tile) * blocks_per_row);
+                    let col = n - out_col_offset;
+                    *out.get_unchecked_mut(ml * out_stride + col) =
+                        finish_epilogue(hsum256_ps(acc) - dot_f32_avx2(ws, xb0, blocks_per_row), bias, n, relu);
+                }
+                n += 1;
             }
         }
     }
@@ -1417,37 +1762,155 @@ unsafe fn gemm_q4_0_sse42(
         let ones16 = _mm_set1_epi16(1);
         let row_q_stride = blocks_per_row * Q_BLOCK;
         let row_p_stride = blocks_per_row * 16;
+        const M_TILE: usize = 256;
+        let mut xbias_tile = Vec::<f32>::new();
 
-        for ml in 0..m_rows {
-            let m0 = m_start + ml;
-            let xq = act.qs.as_ptr().add(m0 * row_q_stride);
-            let xs = act.scales.as_ptr().add(m0 * blocks_per_row);
-            let xsum = act.sums.as_ptr().add(m0 * blocks_per_row);
-            for n in n_start..n_end {
+        // Register-blocked MR=3 x NR=2 SSE4.2 microkernel (6 `xmm` accumulators, 3x fewer unpacks).
+        for m_tile in (0..m_rows).step_by(M_TILE) {
+            let m_tile_end = (m_tile + M_TILE).min(m_rows);
+            build_q4_xbias_tile(act, m_start, m_tile, m_tile_end, blocks_per_row, &mut xbias_tile);
+            let mut n = n_start;
+
+            while n + 2 <= n_end {
+                let wp0 = w_packed.as_ptr().add(n * row_p_stride);
+                let wp1 = wp0.add(row_p_stride);
+                let ws0 = w_scales.as_ptr().add(n * blocks_per_row);
+                let ws1 = ws0.add(blocks_per_row);
+
+                let mut ml = m_tile;
+                while ml + 3 <= m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq0 = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xq1 = xq0.add(row_q_stride);
+                    let xq2 = xq1.add(row_q_stride);
+                    let xs0 = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let xs1 = xs0.add(blocks_per_row);
+                    let xs2 = xs1.add(blocks_per_row);
+
+                    let mut c00 = _mm_setzero_ps();
+                    let mut c01 = _mm_setzero_ps();
+                    let mut c10 = _mm_setzero_ps();
+                    let mut c11 = _mm_setzero_ps();
+                    let mut c20 = _mm_setzero_ps();
+                    let mut c21 = _mm_setzero_ps();
+
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+                        let p_off = b * 16;
+                        let dx0 = *xs0.add(b);
+                        let dx1 = *xs1.add(b);
+                        let dx2 = *xs2.add(b);
+
+                        macro_rules! step_col_sse {
+                            ($wp:expr, $ws:expr, $a0:ident, $a1:ident, $a2:ident) => {{
+                                let raw16 = _mm_loadu_si128($wp.add(p_off) as *const __m128i);
+                                let lo = _mm_and_si128(raw16, mask_lo);
+                                let hi = _mm_and_si128(_mm_srli_epi16(raw16, 4), mask_lo);
+                                let w_lo_u = _mm_unpacklo_epi8(lo, hi);
+                                let w_hi_u = _mm_unpackhi_epi8(lo, hi);
+                                let dw = *$ws.add(b);
+                                let p0 = _mm_add_epi32(
+                                    _mm_madd_epi16(_mm_maddubs_epi16(w_lo_u, _mm_loadu_si128(xq0.add(q_off) as *const __m128i)), ones16),
+                                    _mm_madd_epi16(_mm_maddubs_epi16(w_hi_u, _mm_loadu_si128(xq0.add(q_off + 16) as *const __m128i)), ones16),
+                                );
+                                $a0 = _mm_add_ps($a0, _mm_mul_ps(_mm_cvtepi32_ps(p0), _mm_set1_ps(dw * dx0)));
+                                let p1 = _mm_add_epi32(
+                                    _mm_madd_epi16(_mm_maddubs_epi16(w_lo_u, _mm_loadu_si128(xq1.add(q_off) as *const __m128i)), ones16),
+                                    _mm_madd_epi16(_mm_maddubs_epi16(w_hi_u, _mm_loadu_si128(xq1.add(q_off + 16) as *const __m128i)), ones16),
+                                );
+                                $a1 = _mm_add_ps($a1, _mm_mul_ps(_mm_cvtepi32_ps(p1), _mm_set1_ps(dw * dx1)));
+                                let p2 = _mm_add_epi32(
+                                    _mm_madd_epi16(_mm_maddubs_epi16(w_lo_u, _mm_loadu_si128(xq2.add(q_off) as *const __m128i)), ones16),
+                                    _mm_madd_epi16(_mm_maddubs_epi16(w_hi_u, _mm_loadu_si128(xq2.add(q_off + 16) as *const __m128i)), ones16),
+                                );
+                                $a2 = _mm_add_ps($a2, _mm_mul_ps(_mm_cvtepi32_ps(p2), _mm_set1_ps(dw * dx2)));
+                            }};
+                        }
+                        step_col_sse!(wp0, ws0, c00, c10, c20);
+                        step_col_sse!(wp1, ws1, c01, c11, c21);
+                    }
+
+                    let xb0 = xbias_tile.as_ptr().add((ml - m_tile) * blocks_per_row);
+                    let xb1 = xb0.add(blocks_per_row);
+                    let xb2 = xb1.add(blocks_per_row);
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    let o1 = o0.add(out_stride);
+                    let o2 = o1.add(out_stride);
+
+                    *o0 = finish_epilogue(hsum128_ps(c00) - dot_f32_sse42(ws0, xb0, blocks_per_row), bias, n, relu);
+                    *o0.add(1) = finish_epilogue(hsum128_ps(c01) - dot_f32_sse42(ws1, xb0, blocks_per_row), bias, n + 1, relu);
+                    *o1 = finish_epilogue(hsum128_ps(c10) - dot_f32_sse42(ws0, xb1, blocks_per_row), bias, n, relu);
+                    *o1.add(1) = finish_epilogue(hsum128_ps(c11) - dot_f32_sse42(ws1, xb1, blocks_per_row), bias, n + 1, relu);
+                    *o2 = finish_epilogue(hsum128_ps(c20) - dot_f32_sse42(ws0, xb2, blocks_per_row), bias, n, relu);
+                    *o2.add(1) = finish_epilogue(hsum128_ps(c21) - dot_f32_sse42(ws1, xb2, blocks_per_row), bias, n + 1, relu);
+                    ml += 3;
+                }
+
+                while ml < m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xs = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let mut c0 = _mm_setzero_ps();
+                    let mut c1 = _mm_setzero_ps();
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+                        let p_off = b * 16;
+                        let x_lo = _mm_loadu_si128(xq.add(q_off) as *const __m128i);
+                        let x_hi = _mm_loadu_si128(xq.add(q_off + 16) as *const __m128i);
+                        let dx = *xs.add(b);
+                        macro_rules! step1_sse {
+                            ($wp:expr, $ws:expr, $acc:ident) => {{
+                                let raw16 = _mm_loadu_si128($wp.add(p_off) as *const __m128i);
+                                let lo = _mm_and_si128(raw16, mask_lo);
+                                let hi = _mm_and_si128(_mm_srli_epi16(raw16, 4), mask_lo);
+                                let p = _mm_add_epi32(
+                                    _mm_madd_epi16(_mm_maddubs_epi16(_mm_unpacklo_epi8(lo, hi), x_lo), ones16),
+                                    _mm_madd_epi16(_mm_maddubs_epi16(_mm_unpackhi_epi8(lo, hi), x_hi), ones16),
+                                );
+                                $acc = _mm_add_ps($acc, _mm_mul_ps(_mm_cvtepi32_ps(p), _mm_set1_ps(*$ws.add(b) * dx)));
+                            }};
+                        }
+                        step1_sse!(wp0, ws0, c0);
+                        step1_sse!(wp1, ws1, c1);
+                    }
+                    let xb0 = xbias_tile.as_ptr().add((ml - m_tile) * blocks_per_row);
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    *o0 = finish_epilogue(hsum128_ps(c0) - dot_f32_sse42(ws0, xb0, blocks_per_row), bias, n, relu);
+                    *o0.add(1) = finish_epilogue(hsum128_ps(c1) - dot_f32_sse42(ws1, xb0, blocks_per_row), bias, n + 1, relu);
+                    ml += 1;
+                }
+                n += 2;
+            }
+
+            if n < n_end {
                 let wp = w_packed.as_ptr().add(n * row_p_stride);
                 let ws = w_scales.as_ptr().add(n * blocks_per_row);
-                let mut acc = _mm_setzero_ps();
-                let mut corr = 0.0f32;
-                for b in 0..blocks_per_row {
-                    let raw16 = _mm_loadu_si128(wp.add(b * 16) as *const __m128i);
-                    let lo = _mm_and_si128(raw16, mask_lo);
-                    let hi = _mm_and_si128(_mm_srli_epi16(raw16, 4), mask_lo);
-                    let w_lo_u = _mm_unpacklo_epi8(lo, hi);
-                    let w_hi_u = _mm_unpackhi_epi8(lo, hi);
-                    let x_lo = _mm_loadu_si128(xq.add(b * 32) as *const __m128i);
-                    let x_hi = _mm_loadu_si128(xq.add(b * 32 + 16) as *const __m128i);
-                    let p = _mm_add_epi32(
-                        _mm_madd_epi16(_mm_maddubs_epi16(w_lo_u, x_lo), ones16),
-                        _mm_madd_epi16(_mm_maddubs_epi16(w_hi_u, x_hi), ones16),
-                    );
-                    let dx = *xs.add(b);
-                    let dw = *ws.add(b);
-                    acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(p), _mm_set1_ps(dw * dx)));
-                    corr += dw * ((*xsum.add(b) * 8) as f32) * dx;
+                for ml in m_tile..m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xs = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let mut acc = _mm_setzero_ps();
+                    for b in 0..blocks_per_row {
+                        let raw16 = _mm_loadu_si128(wp.add(b * 16) as *const __m128i);
+                        let lo = _mm_and_si128(raw16, mask_lo);
+                        let hi = _mm_and_si128(_mm_srli_epi16(raw16, 4), mask_lo);
+                        let w_lo_u = _mm_unpacklo_epi8(lo, hi);
+                        let w_hi_u = _mm_unpackhi_epi8(lo, hi);
+                        let x_lo = _mm_loadu_si128(xq.add(b * 32) as *const __m128i);
+                        let x_hi = _mm_loadu_si128(xq.add(b * 32 + 16) as *const __m128i);
+                        let p = _mm_add_epi32(
+                            _mm_madd_epi16(_mm_maddubs_epi16(w_lo_u, x_lo), ones16),
+                            _mm_madd_epi16(_mm_maddubs_epi16(w_hi_u, x_hi), ones16),
+                        );
+                        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_cvtepi32_ps(p), _mm_set1_ps(*ws.add(b) * *xs.add(b))));
+                    }
+                    let xb0 = xbias_tile.as_ptr().add((ml - m_tile) * blocks_per_row);
+                    let col = n - out_col_offset;
+                    *out.get_unchecked_mut(ml * out_stride + col) =
+                        finish_epilogue(hsum128_ps(acc) - dot_f32_sse42(ws, xb0, blocks_per_row), bias, n, relu);
                 }
-                let col = n - out_col_offset;
-                *out.get_unchecked_mut(ml * out_stride + col) =
-                    finish_epilogue(hsum128_ps(acc) - corr, bias, n, relu);
             }
         }
     }
@@ -1477,27 +1940,148 @@ unsafe fn gemm_q4_0_arm_dotprod(
         let bias8 = vdupq_n_s8(8);
         let row_q_stride = blocks_per_row * Q_BLOCK;
         let row_p_stride = blocks_per_row * 16;
+        const M_TILE: usize = 256;
 
-        for ml in 0..m_rows {
-            let m0 = m_start + ml;
-            let xq = act.qs.as_ptr().add(m0 * row_q_stride);
-            let xs = act.scales.as_ptr().add(m0 * blocks_per_row);
-            for n in n_start..n_end {
+        // Register-blocked MR=4 x NR=2 microkernel (8 `f32x4` accumulators on 32 NEON regs):
+        // unpacks each Q4_0 block ONCE per 4 token rows (4x fewer nibble unpacks & weight loads!).
+        for m_tile in (0..m_rows).step_by(M_TILE) {
+            let m_tile_end = (m_tile + M_TILE).min(m_rows);
+            let mut n = n_start;
+
+            while n + 2 <= n_end {
+                let wp0 = w_packed.as_ptr().add(n * row_p_stride);
+                let wp1 = wp0.add(row_p_stride);
+                let ws0 = w_scales.as_ptr().add(n * blocks_per_row);
+                let ws1 = ws0.add(blocks_per_row);
+
+                let mut ml = m_tile;
+                while ml + 4 <= m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq0 = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xq1 = xq0.add(row_q_stride);
+                    let xq2 = xq1.add(row_q_stride);
+                    let xq3 = xq2.add(row_q_stride);
+                    let xs0 = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let xs1 = xs0.add(blocks_per_row);
+                    let xs2 = xs1.add(blocks_per_row);
+                    let xs3 = xs2.add(blocks_per_row);
+
+                    let mut a00 = vdupq_n_f32(0.0);
+                    let mut a01 = vdupq_n_f32(0.0);
+                    let mut a10 = vdupq_n_f32(0.0);
+                    let mut a11 = vdupq_n_f32(0.0);
+                    let mut a20 = vdupq_n_f32(0.0);
+                    let mut a21 = vdupq_n_f32(0.0);
+                    let mut a30 = vdupq_n_f32(0.0);
+                    let mut a31 = vdupq_n_f32(0.0);
+
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+                        let p_off = b * 16;
+
+                        let r0 = vld1q_u8(wp0.add(p_off));
+                        let lo0 = vandq_u8(r0, mask_lo);
+                        let hi0 = vshrq_n_u8(r0, 4);
+                        let w0_lo = vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo0, hi0)), bias8);
+                        let w0_hi = vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo0, hi0)), bias8);
+
+                        let r1 = vld1q_u8(wp1.add(p_off));
+                        let lo1 = vandq_u8(r1, mask_lo);
+                        let hi1 = vshrq_n_u8(r1, 4);
+                        let w1_lo = vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo1, hi1)), bias8);
+                        let w1_hi = vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo1, hi1)), bias8);
+
+                        let dw0 = *ws0.add(b);
+                        let dw1 = *ws1.add(b);
+
+                        macro_rules! step_arm {
+                            ($xq:expr, $xs:expr, $c0:ident, $c1:ident) => {{
+                                let xl = vld1q_s8($xq.add(q_off));
+                                let xh = vld1q_s8($xq.add(q_off + 16));
+                                let dx = *$xs.add(b);
+                                $c0 = vfmaq_n_f32($c0, vcvtq_f32_s32(sdot32(w0_lo, w0_hi, xl, xh)), dw0 * dx);
+                                $c1 = vfmaq_n_f32($c1, vcvtq_f32_s32(sdot32(w1_lo, w1_hi, xl, xh)), dw1 * dx);
+                            }};
+                        }
+                        step_arm!(xq0, xs0, a00, a01);
+                        step_arm!(xq1, xs1, a10, a11);
+                        step_arm!(xq2, xs2, a20, a21);
+                        step_arm!(xq3, xs3, a30, a31);
+                    }
+
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    let o1 = o0.add(out_stride);
+                    let o2 = o1.add(out_stride);
+                    let o3 = o2.add(out_stride);
+                    *o0 = finish_epilogue(vaddvq_f32(a00), bias, n, relu);
+                    *o0.add(1) = finish_epilogue(vaddvq_f32(a01), bias, n + 1, relu);
+                    *o1 = finish_epilogue(vaddvq_f32(a10), bias, n, relu);
+                    *o1.add(1) = finish_epilogue(vaddvq_f32(a11), bias, n + 1, relu);
+                    *o2 = finish_epilogue(vaddvq_f32(a20), bias, n, relu);
+                    *o2.add(1) = finish_epilogue(vaddvq_f32(a21), bias, n + 1, relu);
+                    *o3 = finish_epilogue(vaddvq_f32(a30), bias, n, relu);
+                    *o3.add(1) = finish_epilogue(vaddvq_f32(a31), bias, n + 1, relu);
+                    ml += 4;
+                }
+
+                while ml < m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xs = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let mut a0 = vdupq_n_f32(0.0);
+                    let mut a1 = vdupq_n_f32(0.0);
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+                        let p_off = b * 16;
+                        let xl = vld1q_s8(xq.add(q_off));
+                        let xh = vld1q_s8(xq.add(q_off + 16));
+                        let dx = *xs.add(b);
+
+                        let r0 = vld1q_u8(wp0.add(p_off));
+                        let lo0 = vandq_u8(r0, mask_lo);
+                        let hi0 = vshrq_n_u8(r0, 4);
+                        let w0_lo = vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo0, hi0)), bias8);
+                        let w0_hi = vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo0, hi0)), bias8);
+                        a0 = vfmaq_n_f32(a0, vcvtq_f32_s32(sdot32(w0_lo, w0_hi, xl, xh)), *ws0.add(b) * dx);
+
+                        let r1 = vld1q_u8(wp1.add(p_off));
+                        let lo1 = vandq_u8(r1, mask_lo);
+                        let hi1 = vshrq_n_u8(r1, 4);
+                        let w1_lo = vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo1, hi1)), bias8);
+                        let w1_hi = vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo1, hi1)), bias8);
+                        a1 = vfmaq_n_f32(a1, vcvtq_f32_s32(sdot32(w1_lo, w1_hi, xl, xh)), *ws1.add(b) * dx);
+                    }
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    *o0 = finish_epilogue(vaddvq_f32(a0), bias, n, relu);
+                    *o0.add(1) = finish_epilogue(vaddvq_f32(a1), bias, n + 1, relu);
+                    ml += 1;
+                }
+                n += 2;
+            }
+
+            if n < n_end {
                 let wp = w_packed.as_ptr().add(n * row_p_stride);
                 let ws = w_scales.as_ptr().add(n * blocks_per_row);
-                let mut acc = vdupq_n_f32(0.0);
-                for b in 0..blocks_per_row {
-                    let raw = vld1q_u8(wp.add(b * 16));
-                    let lo = vandq_u8(raw, mask_lo);
-                    let hi = vshrq_n_u8(raw, 4);
-                    let w_lo = vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo, hi)), bias8);
-                    let w_hi = vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo, hi)), bias8);
-                    let p = sdot32(w_lo, w_hi, vld1q_s8(xq.add(b * 32)), vld1q_s8(xq.add(b * 32 + 16)));
-                    acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p), *ws.add(b) * *xs.add(b));
+                for ml in m_tile..m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xs = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let mut acc = vdupq_n_f32(0.0);
+                    for b in 0..blocks_per_row {
+                        let raw = vld1q_u8(wp.add(b * 16));
+                        let lo = vandq_u8(raw, mask_lo);
+                        let hi = vshrq_n_u8(raw, 4);
+                        let w_lo = vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo, hi)), bias8);
+                        let w_hi = vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo, hi)), bias8);
+                        let p = sdot32(w_lo, w_hi, vld1q_s8(xq.add(b * 32)), vld1q_s8(xq.add(b * 32 + 16)));
+                        acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p), *ws.add(b) * *xs.add(b));
+                    }
+                    let col = n - out_col_offset;
+                    *out.get_unchecked_mut(ml * out_stride + col) =
+                        finish_epilogue(vaddvq_f32(acc), bias, n, relu);
                 }
-                let col = n - out_col_offset;
-                *out.get_unchecked_mut(ml * out_stride + col) =
-                    finish_epilogue(vaddvq_f32(acc), bias, n, relu);
             }
         }
     }

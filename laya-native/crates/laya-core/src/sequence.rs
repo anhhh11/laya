@@ -641,6 +641,35 @@ pub struct CollatedBatch {
     pub num_markers: usize,
 }
 
+/// Deduplicate prepared sequences by exact canonical forward input `(ids, markers, qtype)`.
+///
+/// Two sequences with identical `ids`, `markers`, and `qtype` produce mathematically identical
+/// encoder/head logits under any deterministic backend. Returns `(unique_indices, row_to_unique)`
+/// where `unique_indices.len() == U <= sequences.len()` and `row_to_unique[row]` maps each
+/// original row to its corresponding index `0..U` in the deduplicated forward batch.
+pub fn deduplicate_sequences(sequences: &[BuiltSequence]) -> (Vec<usize>, Vec<usize>) {
+    use std::collections::HashMap;
+    let n = sequences.len();
+    if n <= 1 {
+        return ((0..n).collect(), (0..n).collect());
+    }
+    let mut seen: HashMap<(&[u32], &[usize], u8), usize> = HashMap::with_capacity(n);
+    let mut unique_indices = Vec::with_capacity(n);
+    let mut row_to_unique = Vec::with_capacity(n);
+    for (idx, seq) in sequences.iter().enumerate() {
+        let key = (seq.ids.as_slice(), seq.markers.as_slice(), seq.qtype as u8);
+        if let Some(&u) = seen.get(&key) {
+            row_to_unique.push(u);
+        } else {
+            let u = unique_indices.len();
+            seen.insert(key, u);
+            unique_indices.push(idx);
+            row_to_unique.push(u);
+        }
+    }
+    (unique_indices, row_to_unique)
+}
+
 pub fn collate_sequences(sequences: &[BuiltSequence], pad_id: u32) -> CollatedBatch {
     let b = sequences.len();
     let max_l = sequences

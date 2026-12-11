@@ -657,6 +657,7 @@ pub fn quantize_w8a16(weights: &[f32], rows: usize, cols: usize) -> QuantW8A16 {
 pub struct EmbeddingStore {
     archive: SafeTensorsArchive,
     tensor_name: String,
+    scales_name: Option<String>,
     pub vocab_size: usize,
     pub hidden_size: usize,
     pub dtype: TensorDtype,
@@ -664,6 +665,33 @@ pub struct EmbeddingStore {
 
 impl EmbeddingStore {
     pub fn from_archive(archive: SafeTensorsArchive, tensor_name: &str) -> Result<Self> {
+        let q8_name = format!("{tensor_name}.q8_row_qs");
+        let scales_name = format!("{tensor_name}.q8_row_scales");
+        if archive.contains(&q8_name) && archive.contains(&scales_name) {
+            let info = archive.info(&q8_name)?;
+            let s_info = archive.info(&scales_name)?;
+            if info.shape.len() != 2 || info.dtype != TensorDtype::I8 {
+                return Err(LayaError::Weights(format!(
+                    "row-Q8 embedding '{q8_name}' must be 2D I8, got {:?} {:?}",
+                    info.dtype, info.shape
+                )));
+            }
+            if s_info.shape != [info.shape[0]] || s_info.dtype != TensorDtype::F32 {
+                return Err(LayaError::Weights(format!(
+                    "row-Q8 embedding scales '{scales_name}' must be 1D F32 [{}], got {:?} {:?}",
+                    info.shape[0], s_info.dtype, s_info.shape
+                )));
+            }
+            return Ok(Self {
+                vocab_size: info.shape[0],
+                hidden_size: info.shape[1],
+                dtype: TensorDtype::I8,
+                archive,
+                tensor_name: q8_name,
+                scales_name: Some(scales_name),
+            });
+        }
+
         let info = archive.info(tensor_name)?;
         if info.shape.len() != 2 {
             return Err(LayaError::Weights(format!(
@@ -677,7 +705,13 @@ impl EmbeddingStore {
             dtype: info.dtype,
             archive,
             tensor_name: tensor_name.to_string(),
+            scales_name: None,
         })
+    }
+
+    #[inline]
+    pub fn is_q8_row(&self) -> bool {
+        self.scales_name.is_some() && self.dtype == TensorDtype::I8
     }
 
     #[inline]
@@ -686,10 +720,30 @@ impl EmbeddingStore {
     }
 
     pub fn to_f16_bits(&self) -> Result<Vec<u16>> {
+        if self.is_q8_row() {
+            let v = self.vocab_size;
+            let d = self.hidden_size;
+            let mut out = Vec::with_capacity(v * d);
+            let mut row = vec![0.0f32; d];
+            for r in 0..v {
+                self.gather_row_f32(r as u32, &mut row)?;
+                out.extend(row.iter().map(|&x| f16::from_f32(x).to_bits()));
+            }
+            return Ok(out);
+        }
         self.archive.read_f16_bits(&self.tensor_name)
     }
 
     pub fn to_f32(&self) -> Result<Vec<f32>> {
+        if self.is_q8_row() {
+            let v = self.vocab_size;
+            let d = self.hidden_size;
+            let mut out = vec![0.0f32; v * d];
+            for r in 0..v {
+                self.gather_row_f32(r as u32, &mut out[r * d..(r + 1) * d])?;
+            }
+            return Ok(out);
+        }
         self.archive.read_f32(&self.tensor_name)
     }
 
@@ -706,6 +760,18 @@ impl EmbeddingStore {
         let elem = self.dtype.elem_bytes();
         let row_bytes = &raw[idx * d * elem..(idx + 1) * d * elem];
         match self.dtype {
+            TensorDtype::I8 => {
+                let scale = if let Some(ref sname) = self.scales_name {
+                    let sb = self.archive.raw_bytes(sname)?;
+                    let off = idx * 4;
+                    f32::from_le_bytes([sb[off], sb[off + 1], sb[off + 2], sb[off + 3]])
+                } else {
+                    1.0
+                };
+                for (j, &b) in row_bytes.iter().enumerate() {
+                    out[j] = (b as i8 as f32) * scale;
+                }
+            }
             TensorDtype::F16 => {
                 for (j, chunk) in row_bytes.chunks_exact(2).enumerate() {
                     out[j] = f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32();
@@ -1096,8 +1162,10 @@ impl LayaModelWeights {
 }
 
 /// Export a checkpoint's `SafeTensorsArchive` into a pre-quantized `.layaq` SafeTensors buffer
-/// (`Q8_0`, `Q4_0`, or `W8A16`), keeping 1D norms/biases in `F32` and `tok_embeddings` in `F16`
-/// so reload via `mmap` or browser `loadFromBytes` requires zero runtime quantization.
+/// (`Q8_0`, `Q4_0`, or `W8A16`), keeping 1D norms/biases in `F32` and streamingly quantizing
+/// `tok_embeddings` row-wise to symmetric `I8 + F32 scale` (`~50%` smaller embedding table,
+/// cosine `>= 0.9994`) so reload via `mmap` or browser `loadFromBytes` requires zero runtime
+/// quantization.
 pub fn export_layaq_bytes(archive: &SafeTensorsArchive, quant: QuantFormat) -> Result<Vec<u8>> {
     struct OwnedEntry {
         name: String,
@@ -1112,8 +1180,52 @@ pub fn export_layaq_bytes(archive: &SafeTensorsArchive, quant: QuantFormat) -> R
     let mut owned: Vec<OwnedEntry> = Vec::new();
     for name in names {
         let info = archive.info(&name)?;
+
+        // Streamingly quantize the 256k/50k token embedding table row-wise into symmetric I8 + F32
+        // scale for quantized `.layaq` exports (saves ~196 MiB on `multilingual` with zero peak
+        // F32 full-table allocation).
+        if name == "encoder.embeddings.tok_embeddings.weight"
+            && info.shape.len() == 2
+            && !matches!(quant, QuantFormat::Fp16 | QuantFormat::Fp32)
+        {
+            let emb = EmbeddingStore::from_archive(archive.clone(), &name)?;
+            let rows = emb.vocab_size;
+            let cols = emb.hidden_size;
+            let mut qs_bytes = vec![0u8; rows * cols];
+            let mut scales = vec![0.0f32; rows];
+            let mut row_f32 = vec![0.0f32; cols];
+            for r in 0..rows {
+                emb.gather_row_f32(r as u32, &mut row_f32)?;
+                let mut amax = 0.0f32;
+                for &v in &row_f32 {
+                    amax = amax.max(v.abs());
+                }
+                let scale = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                scales[r] = scale;
+                let dst = &mut qs_bytes[r * cols..(r + 1) * cols];
+                for j in 0..cols {
+                    dst[j] = (row_f32[j] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                }
+            }
+            owned.push(OwnedEntry {
+                name: format!("{name}.q8_row_qs"),
+                dtype: TensorDtype::I8,
+                shape: vec![rows, cols],
+                bytes: qs_bytes,
+            });
+            owned.push(OwnedEntry {
+                name: format!("{name}.q8_row_scales"),
+                dtype: TensorDtype::F32,
+                shape: vec![rows],
+                bytes: bytemuck::cast_slice(&scales).to_vec(),
+            });
+            continue;
+        }
+
         let is_quantizable_2d = info.shape.len() == 2
             && name != "encoder.embeddings.tok_embeddings.weight"
+            && !name.starts_with("encoder.embeddings.tok_embeddings.weight.")
             && name != "type_emb.weight"
             && name != "scorer.3.weight"
             && name != "act_head.2.weight";
