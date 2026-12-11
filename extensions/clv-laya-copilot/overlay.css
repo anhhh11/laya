@@ -1,0 +1,172 @@
+/* Laya Copilot — React-safe inline annotations & Live Spectate visuals for https://clv.qxbao.dev/
+ * Strictly scoped to [data-laya-*], .laya-clicking, and [data-laya-ui="1"] so React layout & skin tokens stay intact. */
+
+.decision-option[data-laya-rank="top"] {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(201, 162, 76, 0.92),
+    0 0 18px -6px rgba(201, 162, 76, 0.45);
+  background-image: linear-gradient(
+    90deg,
+    rgba(201, 162, 76, 0.16) 0%,
+    rgba(201, 162, 76, 0.04) 65%,
+    transparent 100%
+  );
+}
+
+.decision-option[data-laya-rank="top"][data-laya-abstained="true"] {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(226, 169, 59, 0.85),
+    0 0 14px -6px rgba(226, 169, 59, 0.35);
+  background-image: linear-gradient(
+    90deg,
+    rgba(226, 169, 59, 0.14) 0%,
+    rgba(226, 169, 59, 0.03) 65%,
+    transparent 100%
+  );
+}
+
+/* Live Spectate: animated gold targeting ring while Auto-Pilot counts down */
+.decision-option[data-laya-targeting="true"] {
+  outline: 2px solid #e8c776;
+  outline-offset: 2px;
+  box-shadow:
+    inset 0 0 0 2px rgba(232, 199, 118, 0.96),
+    0 0 0 4px rgba(201, 162, 76, 0.28),
+    0 0 24px -4px rgba(232, 199, 118, 0.65);
+  animation: laya-target-pulse 0.95s ease-in-out infinite;
+}
+
+/* Brief 140ms tactile button-press flash right before clicking */
+.decision-option.laya-clicking {
+  outline: 2px solid #f6dc93 !important;
+  outline-offset: 1px;
+  transform: scale(0.985);
+  filter: brightness(1.16);
+  box-shadow:
+    inset 0 0 0 2px #f6dc93,
+    0 0 0 5px rgba(192, 65, 47, 0.42),
+    0 0 26px -2px rgba(246, 220, 147, 0.85) !important;
+  transition: transform 90ms ease-out, filter 90ms ease-out, box-shadow 90ms ease-out;
+}
+
+@keyframes laya-target-pulse {
+  0%, 100% {
+    box-shadow:
+      inset 0 0 0 2px rgba(232, 199, 118, 0.95),
+      0 0 0 3px rgba(201, 162, 76, 0.22),
+      0 0 18px -4px rgba(232, 199, 118, 0.52);
+  }
+  50% {
+    box-shadow:
+      inset 0 0 0 2px rgba(246, 220, 147, 1),
+      0 0 0 6px rgba(201, 162, 76, 0.36),
+      0 0 28px -2px rgba(246, 220, 147, 0.78);
+  }
+}
+
+@keyframes laya-countdown-shrink {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
+.laya-inline-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  pointer-events: none;
+  user-select: none;
+  font-family: "Be Vietnam Pro", system-ui, sans-serif;
+}
+
+.laya-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.laya-pill-top {
+  background: #1b130d;
+  color: #f3d280;
+  border: 1px solid #c9a24c;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+.laya-pill-targeting {
+  background: linear-gradient(135deg, #c74734 0%, #982218 100%);
+  color: #fff6ec;
+  border: 1px solid #f0d284;
+  box-shadow: 0 1px 8px rgba(192, 65, 47, 0.5);
+  font-variant-numeric: tabular-nums;
+}
+
+.laya-pill-abstain {
+  background: #281b0c;
+  color: #f6c768;
+  border: 1px dashed #e2a93b;
+}
+
+.laya-pill-alt {
+  background: rgba(24, 18, 13, 0.82);
+  color: #ddd0ba;
+  border: 1px solid rgba(169, 154, 130, 0.48);
+}
+
+.laya-pill-virtue {
+  background: rgba(24, 48, 22, 0.9);
+  color: #bfeaa8;
+  border: 1px solid rgba(108, 163, 88, 0.72);
+}
+
+.laya-pill-commerce {
+  background: rgba(52, 38, 15, 0.9);
+  color: #f2d388;
+  border: 1px solid rgba(201, 162, 76, 0.65);
+}
+
+.laya-pill-neutral {
+  background: rgba(31, 24, 19, 0.86);
+  color: #cfc2ad;
+  border: 1px solid rgba(138, 122, 102, 0.5);
+}
+
+.laya-pill-dark,
+.laya-pill-danger {
+  background: rgba(86, 20, 15, 0.94);
+  color: #ffd5cd;
+  border: 1px solid rgba(217, 90, 70, 0.85);
+}
+
+.laya-countdown-track {
+  flex: 1 0 100%;
+  height: 4px;
+  margin-top: 2px;
+  border-radius: 999px;
+  background: rgba(20, 14, 10, 0.65);
+  border: 1px solid rgba(201, 162, 76, 0.35);
+  overflow: hidden;
+}
+
+.laya-countdown-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  transform-origin: left center;
+  background: linear-gradient(90deg, #c74734 0%, #e8c776 60%, #fff0bf 100%);
+  animation: laya-countdown-shrink var(--laya-delay-ms, 1200ms) linear forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .decision-option[data-laya-targeting="true"] { animation: none; }
+  .decision-option.laya-clicking { transform: none; transition: none; }
+  .laya-countdown-fill { animation: none; }
+}

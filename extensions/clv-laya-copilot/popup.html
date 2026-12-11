@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Laya Copilot — C'est la vie</title>
+  <style>
+    :root {
+      --lacquer: #130e0b;
+      --lacquer-2: #1f1711;
+      --lacquer-3: #2a2018;
+      --rule: #3a2c1f;
+      --eggshell: #ece3cf;
+      --eggshell-2: #a99a82;
+      --gold: #c9a24c;
+      --gold-hi: #e8c776;
+      --son: #c0412f;
+      --la: #6ca358;
+      --amber: #e2a93b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 368px;
+      background: radial-gradient(circle at top right, #261b12 0%, var(--lacquer) 62%);
+      color: var(--eggshell);
+      font: 13px/1.45 "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+    .wrap {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .head img {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      flex: none;
+    }
+    .head-title {
+      flex: 1;
+      min-width: 0;
+    }
+    .head-title h1 {
+      margin: 0;
+      font-family: "Alegreya", Georgia, serif;
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--gold-hi);
+      letter-spacing: 0.01em;
+    }
+    .head-title p {
+      margin: 1px 0 0;
+      font-size: 11px;
+      color: var(--eggshell-2);
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--rule);
+      background: var(--lacquer-2);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--eggshell-2);
+    }
+    .dot.ok { background: var(--la); box-shadow: 0 0 8px rgba(108, 163, 88, 0.7); }
+    .dot.err { background: var(--son); box-shadow: 0 0 8px rgba(192, 65, 47, 0.7); }
+    .dot.busy { background: var(--amber); }
+
+    .card {
+      background: rgba(31, 23, 17, 0.92);
+      border: 1px solid var(--rule);
+      border-radius: 12px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .card-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--gold);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.5px;
+      color: var(--eggshell-2);
+    }
+    .row {
+      display: flex;
+      gap: 7px;
+      align-items: center;
+    }
+    input[type="text"],
+    input[type="url"],
+    input[type="password"],
+    select,
+    textarea {
+      width: 100%;
+      background: var(--lacquer);
+      color: var(--eggshell);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 7px 9px;
+      font: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--gold);
+      box-shadow: 0 0 0 2px rgba(201, 162, 76, 0.18);
+    }
+    textarea {
+      resize: vertical;
+      min-height: 52px;
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--rule);
+      background: var(--lacquer-3);
+      color: var(--eggshell);
+      border-radius: 8px;
+      padding: 7px 11px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, transform 80ms ease;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) {
+      border-color: var(--gold);
+      background: #33261b;
+    }
+    .btn:active:not(:disabled) { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.55; cursor: default; }
+    .btn-gold {
+      background: linear-gradient(135deg, #d7b15b 0%, #b58932 100%);
+      color: #16100b;
+      border-color: #e4c171;
+    }
+    .btn-gold:hover:not(:disabled) {
+      background: linear-gradient(135deg, #e4c171 0%, #c4983f 100%);
+      border-color: #f0d38c;
+    }
+    .btn-son {
+      background: linear-gradient(135deg, #c74734 0%, #99261b 100%);
+      color: #fff6ec;
+      border-color: #d95a46;
+    }
+    .btn-son:hover:not(:disabled) {
+      background: linear-gradient(135deg, #d95642 0%, #ad2e22 100%);
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .diag {
+      font-size: 11.5px;
+      color: var(--eggshell-2);
+      background: rgba(19, 14, 11, 0.72);
+      border: 1px solid rgba(58, 44, 31, 0.85);
+      border-radius: 8px;
+      padding: 8px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .diag-err {
+      color: #ff9c90;
+      border-color: rgba(192, 65, 47, 0.55);
+      background: rgba(192, 65, 47, 0.12);
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--rule);
+      background: var(--lacquer-2);
+      color: var(--eggshell-2);
+    }
+    .chip.loaded {
+      border-color: rgba(108, 163, 88, 0.6);
+      color: #b8e3a6;
+      background: rgba(108, 163, 88, 0.12);
+    }
+    .chip.lora {
+      border-color: rgba(201, 162, 76, 0.65);
+      color: var(--gold-hi);
+      background: rgba(201, 162, 76, 0.14);
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--eggshell);
+      cursor: pointer;
+    }
+    .check-row input { accent-color: var(--gold); cursor: pointer; }
+    details.auth-box summary {
+      cursor: pointer;
+      font-size: 11px;
+      color: var(--eggshell-2);
+      user-select: none;
+    }
+    details.auth-box[open] summary { margin-bottom: 6px; }
+    .footer-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .hint {
+      font-size: 11px;
+      color: var(--eggshell-2);
+      text-align: center;
+      margin: 0;
+    }
+    kbd {
+      background: var(--lacquer-3);
+      border: 1px solid var(--rule);
+      border-radius: 4px;
+      padding: 0 4px;
+      font-size: 10.5px;
+      color: var(--gold-hi);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="head">
+      <img src="icons/icon48.png" alt="Laya Copilot" />
+      <div class="head-title">
+        <h1>Laya Copilot</h1>
+        <p>C'est la vie · System-1 Engine</p>
+      </div>
+      <span class="status-pill" id="statusPill">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">Chưa kiểm tra</span>
+      </span>
+    </header>
+
+    <section class="card">
+      <div class="card-title">
+        <span>Máy chủ Laya</span>
+        <span id="latencyBadge"></span>
+      </div>
+      <label class="field">
+        <span>Laya Server URL</span>
+        <div class="row">
+          <input type="url" id="serverUrl" placeholder="http://127.0.0.1:7885" spellcheck="false" />
+          <button type="button" class="btn btn-gold" id="testBtn">Test</button>
+        </div>
+      </label>
+      <details class="auth-box">
+        <summary>API Key (tùy chọn khi bật auth)</summary>
+        <input type="password" id="apiKey" placeholder="Bearer token..." autocomplete="off" />
+      </details>
+      <div class="diag" id="diagBox">
+        <div id="diagLine">Bấm <b>Test</b> để kiểm tra kết nối và tải danh sách mô hình / LoRA.</div>
+        <div class="chips" id="modelChips"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
+        <span>Mô hình &amp; Nhân cách mặc định</span>
+      </div>
+      <div class="grid-2">
+        <label class="field">
+          <span>Policy Model</span>
+          <select id="policyModel"></select>
+        </label>
+        <label class="field">
+          <span>Judge Model</span>
+          <select id="judgeModel"></select>
+        </label>
+      </div>
+      <label class="field">
+        <span>Nhân cách (Mục tiêu CLV-Policy)</span>
+        <select id="personaId"></select>
+      </label>
+      <label class="field" id="customGoalWrap" hidden>
+        <span>Mục tiêu tùy chỉnh (tiếng Việt)</span>
+        <textarea id="customGoal" placeholder="Ví dụ: Ưu tiên học vấn, giữ sức khỏe và gia đình êm ấm..."></textarea>
+      </label>
+      <label class="check-row">
+        <span>Bật nhãn CLV-Judge (Hành vi · Rủi ro · Hiềm nghi)</span>
+        <input type="checkbox" id="judgeBadges" />
+      </label>
+    </section>
+
+    <div class="footer-actions">
+      <button type="button" class="btn btn-son" id="openGameBtn">Play C'est la vie</button>
+      <button type="button" class="btn" id="openPlaygroundBtn">Open Laya Playground</button>
+    </div>
+    <p class="hint">Phím tắt trong game: <kbd>Alt+L</kbd> bật/tắt Auto-Pilot · HUD nổi hỗ trợ kéo thả.</p>
+  </div>
+
+  <script src="clv_core.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

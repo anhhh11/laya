@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "Laya Copilot — C'est la vie",
+  "short_name": "Laya Copilot",
+  "version": "1.0.0",
+  "description": "System-1 AI Copilot & Auto-Pilot cho C'est la vie (clv.qxbao.dev) chạy qua máy chủ Laya cục bộ.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://clv.qxbao.dev/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Laya Copilot — C'est la vie",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://clv.qxbao.dev/*"
+      ],
+      "js": [
+        "clv_core.js",
+        "content.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

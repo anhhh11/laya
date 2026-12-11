@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="lacquerBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#241911"/>
+      <stop offset="55%" stop-color="#150f0c"/>
+      <stop offset="100%" stop-color="#0c0806"/>
+    </linearGradient>
+    <linearGradient id="goldLeaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f0d284"/>
+      <stop offset="50%" stop-color="#c9a24c"/>
+      <stop offset="100%" stop-color="#9b7427"/>
+    </linearGradient>
+    <linearGradient id="vermilion" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#d44a35"/>
+      <stop offset="100%" stop-color="#9e2419"/>
+    </linearGradient>
+  </defs>
+  <!-- Dark Sơn mài rounded lacquer seal -->
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#lacquerBg)" stroke="url(#goldLeaf)" stroke-width="5"/>
+  <!-- Inner gold hairline frame -->
+  <rect x="13" y="13" width="102" height="102" rx="19" fill="none" stroke="#c9a24c" stroke-opacity="0.38" stroke-width="2"/>
+  <!-- Vermilion lacquer circle (Nam Tào / Bắc Đẩu seal) -->
+  <circle cx="64" cy="64" r="39" fill="url(#vermilion)" stroke="url(#goldLeaf)" stroke-width="3"/>
+  <!-- Stylized Gold Laya 'L' + System-1 spark star -->
+  <path d="M46 40 H57 V77 H83 V88 H46 Z" fill="#f7e7ba"/>
+  <path d="M78 36 L81.8 46.2 L92 50 L81.8 53.8 L78 64 L74.2 53.8 L64 50 L74.2 46.2 Z" fill="url(#goldLeaf)"/>
+</svg>
