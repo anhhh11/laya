@@ -2,7 +2,7 @@
 
 Engineering deep dive comparing **Original Stock Laya** against the **Optimized Laya Platform** across GPU kernels, CPU/Android SIMD, WebGPU/Browser WASM, HTTP micro-batching, Multi-LoRA calibration, MCP, and on-device training.
 
-For the companion measured tables across all workloads and physical devices, see [benchmarks-optimized-rtx2060.md](benchmarks-optimized-rtx2060.md), [q4-vs-q8-and-speed-roadmap.md](q4-vs-q8-and-speed-roadmap.md), and [vision-pairing-rtx2060.md](vision-pairing-rtx2060.md).
+For the companion measured tables across all workloads and physical devices, see [benchmarks-optimized-rtx2060.md](benchmarks-optimized-rtx2060.md), [q4-vs-q8-and-speed-roadmap.md](q4-vs-q8-and-speed-roadmap.md), [vision-multimodal.md](vision-multimodal.md), and [vision-pairing-rtx2060.md](vision-pairing-rtx2060.md).
 
 ---
 
