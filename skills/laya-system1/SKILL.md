@@ -2,16 +2,17 @@
 name: laya-system1
 description: >-
   Interact with the Laya native System-1 decision engine (http://127.0.0.1:7885 or LAYA_URL)
-  via REST, MCP, zero-dep Python/TypeScript clients, or Browser WebGPU (~3.7 ms calibrated
-  choice/score/noul decisions, Multi-LoRA routing, min_confidence abstention, Bayesian/Symbolic
-  gating, lazy model management, UTF-8 BOM CSV/JSONL dataset authoring, and Calibration/LoRA/Fine-Tune
-  training). Use whenever routing intents, triaging tickets, gating LLM/tool calls, pre-labeling
-  datasets, managing Laya checkpoints/LoRAs, or training calibrated domain adapters.
+  via REST, MCP, zero-dep Python/TypeScript clients, or Browser WebGPU (~3.7 ms text & ~16-25 ms
+  native multimodal vision choice/score/noul decisions, image URL/base64, Multi-LoRA routing,
+  min_confidence abstention, Bayesian/Symbolic gating, lazy model/vision management, UTF-8 BOM
+  CSV/JSONL dataset authoring, and Calibration/LoRA/Fine-Tune training). Use whenever routing
+  intents, analyzing images/screenshots, triaging tickets, gating LLM/tool calls, pre-labeling
+  datasets, managing Laya checkpoints/LoRAs/vision, or training calibrated domain adapters.
 ---
 
 # Laya System-1 Decision Engine Playbook
 
-Laya (`laya-server`) is a zero-Python native Rust + CUDA/CPU/WebGPU System-1 decision engine delivering **~3.3–4.0 ms** temperature-calibrated structured decisions (`choice`, `score`, `noul`) at **1,550+ questions/sec**.
+Laya (`laya-server`) is a zero-Python native Rust + CUDA/CPU/WebGPU System-1 decision engine delivering **~3.3–4.0 ms** text decisions (`multilingual` / LoRAs) and **~16–25 ms** new-frame (**~5.6 ms** cached-frame) multimodal image+text decisions (`SmolVLM-201M` native CUDA/CPU) for temperature-calibrated `choice`, `score`, and `noul` outputs.
 
 ## 1. Endpoints, Auth & Bundled Tools
 
@@ -95,13 +96,28 @@ def triage_ticket(text: str, amount_vnd: int, questions: dict) -> dict:
     return {"route": ans["choice"], "confidence": ans["answer_confidence"], "source": "laya_system1"}
 ```
 
-## 5. Lazy Model Load, Unload & Zero-Downtime Hot-Reload
+## 5. Lazy Model, Vision Load/Unload & Zero-Downtime Hot-Reload
 
-`laya-server` keeps `--preload multilingual` warm (~1.45 GB VRAM/GPU) and lazy-loads other checkpoints or LoRAs on demand:
+`laya-server` keeps `--preload multilingual` warm and lazy-loads other checkpoints, LoRAs, or native `vision` (`SmolVLM-201M`) on demand. Requests carrying `state.image` / `state.images` (`http(s)://` URL, `data:image/...;base64,...`, or raw base64) or top-level `image`/`images` route automatically to `vision`:
 
 ```bash
+# Multimodal image URL + text decision (POST /v1/systemone or MCP laya_decide)
+curl -s -X POST http://127.0.0.1:7885/v1/systemone \
+  -H "Content-Type: application/json" \
+  -d '{
+    "state": {"image": "https://example.com/photo.jpg", "note": "package inspection"},
+    "questions": {"outdoors": {"type": "noul", "instructions": "Taken outdoors?"}}
+  }'
+
+# Low-latency single-frame stepping (~16-22 ms new frame, ~5.6 ms cached frame)
+curl -s -X POST http://127.0.0.1:7885/v1/vision/step \
+  -H "Content-Type: application/json" \
+  -d '{"image": "https://example.com/frame.png", "question": {"type": "choice", "instructions": "Move", "criteria": ["left", "right", "jump"]}}'
+
+# Load / hot-swap quantization / unload checkpoints & vision (CUDA: fp16 | fp16_fast | w8a16; CPU: q8_0 | q4_0)
+python3 scripts/laya_client.py load vision --device cuda:1 --quant w8a16
+python3 scripts/laya_client.py unload vision
 python3 scripts/laya_client.py load english --device cuda:0,cuda:1 --quant fp16
-python3 scripts/laya_client.py unload english
 python3 scripts/laya_client.py reload --model multilingual:vi-support   # ArcSwap zero-downtime swap
 ```
 
