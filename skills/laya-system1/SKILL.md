@@ -141,13 +141,14 @@ python3 scripts/dataset_tool.py split --data train.csv --questions questions.jso
 
 ## 7. Calibration, LoRA & Full Fine-Tuning (`/v1/admin/train`)
 
-Choose the lightest mode matching your data size:
-- **`calibrate`** (40–400 rows, <30 s): fits `[choice, score, noul]` & per-language temperatures; exports a 0-weight sidecar (`0.00 ms` latency cost) that reduces ECE and recommends `min_confidence`.
-- **`lora+calibrate`** (100–2,000+ rows, **recommended default**): trains rank-`r` LoRA (`Wqkv`, `Wo`, `Wi`, `Wo`) in FP16 AMP + fits temperatures on held-out validation split.
-- **`lora`** (100–2,000+ rows): rank-`r` adapter weights without temperature refit.
-- **`finetune`** (1,000+ rows): full checkpoint export (`model.safetensors` + configs + tokenizer).
+Choose the lightest mode matching your data size (supports both **text checkpoints** like `multilingual` and **multimodal `vision`**):
+- **`calibrate`** (40–400 rows, <15 s; zero-Python native Rust for `vision` in ~2 s): fits `[choice, score, noul]` & per-language temperatures; exports a 0-weight sidecar (`0.00 ms` latency cost) that reduces ECE and recommends `min_confidence`.
+- **`lora+calibrate`** (60–2,000+ rows, **recommended default**): trains rank-`r` LoRA (`Wqkv`/`Wo`/`Wi`/`Wo` for text, or 20L SmolLM2 `q/k/v/o/gate/up/down` for `vision`) in FP16 + fits temperatures on held-out validation split.
+- **`lora`** (60–2,000+ rows): rank-`r` adapter weights without temperature refit.
+- **`finetune`** (1,000+ rows, text checkpoints): full checkpoint export (`model.safetensors` + configs + tokenizer).
 
 ```bash
+# Text LoRA + calibration -> query via --model multilingual:vi-support
 python3 scripts/train_and_reload.py \
   --base-model multilingual \
   --adapter vi-support \
@@ -155,7 +156,11 @@ python3 scripts/train_and_reload.py \
   --dataset train.csv \
   --questions questions.json \
   --lang vi --rank 8 --alpha 16 --epochs 3
-# Immediately query live via --model multilingual:vi-support !
+
+# Vision calibration-only (~2 s native Rust) or Vision LoRA + calibration -> query via model="vision:<adapter>"
+curl -sS -X POST http://127.0.0.1:7885/v1/admin/train \
+  -H "Content-Type: application/json" \
+  -d '{"base_model": "vision", "adapter_name": "asset-qa", "mode": "lora+calibrate", "questions": {...}, "jsonl": "...", "auto_reload": true}'
 ```
 
 ## 8. Embedding Browser WebGPU (`/sdk/laya-webgpu.{js,wasm}`)

@@ -16,7 +16,7 @@ Complete wire reference for zero-Python `laya-server` (default base URL: `http:/
   - Max request body: `2 MiB` for pure-text & admin model routes; **`16 MiB`** for multimodal vision (`/v1/systemone` when vision enabled, `/v1/vision/*`), `/v1/admin/train`, and `/mcp` (`413 Payload Too Large` above cap; `408 Request Timeout` after 10 s).
   - Remote image URL fetch (`http://` / `https://` only, `--features download`): `20 MiB` cap, `10 s` timeout, max 5 redirects.
   - Concurrency backpressure: `503 Service Unavailable` with `Retry-After: 1` when `--max-concurrent` is saturated.
-  - Wire model security: `model` may be a checkpoint alias (`multilingual`, `english`, `typed-decisions`, `vision`), official repo ID (`convaiinnovations/laya*`), or `<checkpoint>:<adapter>` (`multilingual:vi-support`). Filesystem paths (`/`, `\`, `..`) and unsupported Python keys (`hooks`, `audio`, `video`, `diagnostics`, plus `image` when vision is disabled) are rejected with `422 Unprocessable Entity`.
+  - Wire model security: `model` may be a checkpoint alias (`multilingual`, `english`, `typed-decisions`, `vision`), official repo ID (`convaiinnovations/laya*`), or `<checkpoint>:<adapter>` (`multilingual:vi-support`, `vision:asset-qa`). Filesystem paths (`/`, `\`, `..`) and unsupported Python keys (`hooks`, `audio`, `video`, `diagnostics`, plus `image` when vision is disabled) are rejected with `422 Unprocessable Entity`.
 
 ---
 
@@ -65,7 +65,7 @@ Resolves which base checkpoint and optional LoRA adapter will serve a text state
 ### `POST /v1/systemone`
 Runs calibrated System-1 inference for **one** `state` across **1..M** typed questions in a single forward pass.
 - **Pure text** (no `image`/`images`) → routes to native text engine (`multilingual`/LoRA, `~3–4 ms` GPU).
-- **Multimodal image+text** (`state.image`, `state.images`, top-level `image`/`images`, or `model: "vision"`) → routes transparently to native zero-Python `vision` (`SmolVLM-201M`, `~16–25 ms` new frame / `~5.6 ms` cached frame on GPU).
+- **Multimodal image+text** (`state.image`, `state.images`, top-level `image`/`images`, `model: "vision"`, or `model: "vision:<adapter>"`) → routes transparently to native zero-Python `vision` (`SmolVLM-201M`, `~16–25 ms` new frame / `~5.6 ms` cached frame on GPU; calibration-only adapters add `0.00 ms`, SmolLM2 Vision LoRAs share the Vision CUDA Graph & Image Feature Cache).
 
 - **Request Fields**:
   | Field | Type | Required | Description |
@@ -73,9 +73,9 @@ Runs calibrated System-1 inference for **one** `state` across **1..M** typed que
   | `state` | `string \| object \| array` | Yes* | Input context. Objects may contain `"image"` / `"images"` (`http(s)://` URL, `data:image/...;base64,...`, or raw base64) alongside optional text fields. Arrays (chat histories) truncate from the left; strings/objects from the right. *(Optional for vision if top-level `image`/`images` is supplied.)* |
   | `image` / `images` | `string \| string[]` | No | Top-level image URL / data URI / raw base64 (or array) routing to the native `vision` engine. |
   | `questions` | `object` | Yes | Non-empty map of `<qid> -> QuestionSpec` (`choice`, `score`, or `noul`). |
-  | `model` | `string` | No | Checkpoint (`multilingual`, `english`, `typed-decisions`, `vision`) or Multi-LoRA `<base>:<adapter>` (`multilingual:vi-support`). Omit for auto-routing. |
+  | `model` | `string` | No | Checkpoint (`multilingual`, `english`, `typed-decisions`, `vision`) or Multi-LoRA `<base>:<adapter>` (`multilingual:vi-support`, `vision:asset-qa`). Omit for auto-routing. |
   | `min_confidence` | `float \| object` | No | Scalar in `[0.0, 1.0]` or bucket map (`default`, `<choice\|score\|noul>:<2\|3-5\|6-10\|11+>`). |
-  | `lang` | `string` | No | ISO language code (e.g. `"vi"`, `"en"`) for per-language temperature lookup (text). |
+  | `lang` | `string` | No | ISO language code (e.g. `"vi"`, `"en"`) for per-language temperature lookup (text & vision adapters). |
   | `max_len` | `int` | No | Sequence token cap in `[16, 8192]`. |
   | `head_max_len` | `int` | No | Question/criteria header token cap in `[16, 2048]`. |
 
@@ -194,9 +194,9 @@ Zero-Python native Rust `SmolVLM-201M` (`SigLIP-B/16` + 4× Pixel-Shuffle + `Smo
 
 | Method & Path | Request Payload | Response |
 |---|---|---|
-| `GET /v1/vision/health` | — | `{"status": "ok"\|"disabled", "mode": "native", "loaded": ["vision"], "backend": "cuda-vision"\|"cpu-vision", "device": "...", "dtype": "fp16"\|"w8a16"\|"q8_0"\|"q4_0", "memory_mb": 399.1, "model_path": "..."}` |
-| `POST /v1/vision/systemone` | Same as `/v1/systemone` (`state.image`/`images`, `image`/`images`, `questions`, optional `min_confidence`, `max_len`, `head_max_len`) | `{"answers": {...}, "model": "vision", "backend": "cuda-vision", "device": "...", "dtype": "fp16", "n_images": 1, "infer_ms": 24.65, "routing": {...}}` |
-| `POST /v1/vision/step` | `{"image": "<url\|data-uri\|base64>", "question": <QuestionSpec>, "state"?: {...}}` | `{"answer": <Answer>, "infer_ms": 18.82, "model": "vision", "backend": "cuda-vision", "device": "...", "dtype": "fp16", "n_images": 1}` |
+| `GET /v1/vision/health` | — | `{"status": "ok"\|"disabled", "mode": "native", "loaded": ["vision"], "loaded_adapters": ["vision:..."], "backend": "cuda-vision"\|"cpu-vision", "device": "...", "dtype": "fp16"\|"w8a16"\|"q8_0"\|"q4_0", "memory_mb": 399.1, "model_path": "..."}` |
+| `POST /v1/vision/systemone` | Same as `/v1/systemone` (`state.image`/`images`, `image`/`images`, `questions`, optional `model: "vision:<adapter>"`, `lang`, `min_confidence`, `max_len`, `head_max_len`) | `{"answers": {...}, "model": "vision"\|"vision:<adapter>", "adapter"?: "<adapter>", "backend": "cuda-vision", "device": "...", "dtype": "fp16", "n_images": 1, "infer_ms": 24.65, "routing": {...}}` |
+| `POST /v1/vision/step` | `{"image": "<url\|data-uri\|base64>", "question": <QuestionSpec>, "model"?: "vision:<adapter>", "state"?: {...}}` | `{"answer": <Answer>, "infer_ms": 18.82, "model": "vision"\|"vision:<adapter>", "adapter"?: "<adapter>", "backend": "cuda-vision", "device": "...", "dtype": "fp16", "n_images": 1}` |
 
 - **Supported Image Formats**: `http://` / `https://` URLs (PNG/JPEG/WebP/GIF/BMP), `data:image/...;base64,...` data URIs, or raw base64 strings.
 - **Vision Quantization Modes** (via `LAYA_VISION_QUANT` or `POST /v1/admin/models/load {"model": "vision", "quant": "..."}`):
@@ -209,10 +209,10 @@ Zero-Python native Rust `SmolVLM-201M` (`SigLIP-B/16` + 4× Pixel-Shuffle + `Smo
 
 | Method & Path | Request Payload | Behavior |
 |---|---|---|
-| `GET /v1/admin/models` | — | Lists all discovered checkpoints, LoRAs, and native `vision` (`name`, `kind`, `status`, `device`, `quant`, `memory_mb`, `idle_secs`, `rank`, `path`) plus `vision_enabled` and server defaults. |
-| `POST /v1/admin/models/load` | `{"model": "english"\|"vision"\|"multilingual:lora", "device"?: "cuda:1", "quant"?: "fp16"\|"fp16_fast"\|"w8a16"\|"q8_0"\|"q4_0"\|"fp32", "path"?: "..."}` | Eagerly loads or hot-swaps device/quant for a text checkpoint, `<base>:<lora>` adapter, or native `vision` (persists across subsequent requests). |
-| `POST /v1/admin/models/unload` | `{"model": "english"\|"vision"}` | Frees GPU VRAM/RAM immediately for a checkpoint, adapter, or `vision` (`status: "unloaded"`). |
-| `POST /v1/admin/reload` | `{"model"?: "multilingual:vi-support"}` (or `{}`) | Atomic zero-downtime `ArcSwap` hot-reload of a specific text model/LoRA or all active models (also triggered by `SIGHUP`). |
+| `GET /v1/admin/models` | — | Lists all discovered checkpoints, text LoRAs, native `vision`, and vision adapters (`kind: "vision_lora"`, `calibration_only`, `rank`, `version`, `memory_mb`, `path`) plus `vision_enabled` and server defaults. |
+| `POST /v1/admin/models/load` | `{"model": "english"\|"vision"\|"multilingual:lora"\|"vision:adapter", "device"?: "cuda:1", "quant"?: "fp16"\|"fp16_fast"\|"w8a16"\|"q8_0"\|"q4_0"\|"fp32", "path"?: "..."}` | Eagerly loads or hot-swaps device/quant for a text checkpoint, text LoRA, native `vision`, or calibrated vision adapter (`vision:<adapter>`). |
+| `POST /v1/admin/models/unload` | `{"model": "english"\|"vision"\|"vision:adapter"}` | Frees GPU VRAM/RAM immediately for a checkpoint, adapter, `vision`, or specific vision adapter (`status: "unloaded"`). |
+| `POST /v1/admin/reload` | `{"model"?: "multilingual:vi-support"\|"vision:adapter"}` (or `{}`) | Atomic zero-downtime hot-reload of a specific text/vision model or adapter, or all active models & vision adapters (also triggered by `SIGHUP`). |
 
 ---
 
@@ -250,7 +250,7 @@ Launches asynchronous Calibration, LoRA, LoRA+Calibration, or Full Fine-Tuning w
     "auto_reload": true
   }
   ```
-  *(Provide one of `"csv"`, `"jsonl"`, or `"dataset_name"` referencing a feedback dataset in `--datasets-dir`.)*
+  *(Provide one of `"csv"`, `"jsonl"`, or `"dataset_name"` referencing a feedback dataset in `--datasets-dir`. For calibrated vision adapters, set `"base_model": "vision"` with `"mode": "calibrate"` (zero-Python native Rust, ~2 s), `"lora"`, or `"lora+calibrate"` (GPU SmolLM2 Vision LoRA + validation calibration), storing artifacts in `<loras_dir>/vision/` and auto hot-reloading `"vision:<adapter_name>"`.)*
 - **`GET /v1/admin/train/{job_id}` Response**:
   Reports `status` (`queued` | `running` | `completed` | `failed`), `epoch`, `epochs`, `step`, `total_steps`, `loss`, `val_acc`, `before` & `after` metrics (`val_acc`, `val_nll`, `val_ece`), `recommended_min_confidence`, `artifact_path`, and `reloaded`.
 
@@ -285,9 +285,9 @@ Implements JSON-RPC 2.0 MCP (`2025-03-26` / `2024-11-05` — methods `initialize
 - `GET /sdk/models/{name}/{file}` (requires `--allow-model-download`): Serves `model.q8_0.layaq`, `model.q4_0.layaq` (quantized on the fly if not cached on disk), `model.safetensors`, `tokenizer/tokenizer.json`, `encoder/config.json`, `rl_agent_config.json`.
 - `GET /sdk/loras/{name}`: Serves `<name>.safetensors` (or synthesized SafeTensors for calibration-only `.adapter_config.json` files) for in-browser Multi-LoRA (`loadLoraFromBytes`).
 - `GET /sdk/laya-skill.zip` (and `laya-server export-skill --out DIR [--server-url URL]`): Exports this complete `laya-system1` skill bundle pre-populated with the server's live URL and discovered models.
-- **Native LoRA Tensor Keys (`laya-core::lora`)**:
-  - `encoder.layers.{i}.attn.Wqkv.lora_{A,B}.weight` (`[r, D]` / `[3*D, r]`)
-  - `encoder.layers.{i}.attn.Wo.lora_{A,B}.weight` (`[r, D]` / `[D, r]`)
-  - `encoder.layers.{i}.mlp.Wi.lora_{A,B}.weight` (`[r, D]` / `[2*F, r]`)
-  - `encoder.layers.{i}.mlp.Wo.lora_{A,B}.weight` (`[r, F]` / `[D, r]`)
-  - Sidecar `<adapter>.adapter_config.json`: `{"r": 8, "lora_alpha": 16.0, "base_model_name_or_path": "multilingual", "temperature": [choice_t, score_t, noul_t], "temperature_by_options": {...}, "lang_temperatures": {"vi": {...}}}`. Adapters with 0 `lora_A` tensors act as zero-overhead (`0.00 ms`) calibration-only temperature overrides.
+- **Native LoRA Tensor Keys (`laya-core::lora` & `laya-core::vision::VisionAdapter`)**:
+  - **Text (`mmBERT` / `ModernBERT`)**: `encoder.layers.{i}.attn.{Wqkv,Wo}.lora_{A,B}.weight`, `encoder.layers.{i}.mlp.{Wi,Wo}.lora_{A,B}.weight`.
+  - **Vision (`SmolVLM-201M`, stored under `<loras_dir>/vision/`)**:
+    - SmolLM2 text layers (default): `encoder.text_model.layers.{i}.self_attn.{q_proj,k_proj,v_proj,o_proj}.lora_{A,B}.weight`, `encoder.text_model.layers.{i}.mlp.{gate_proj,up_proj,down_proj}.lora_{A,B}.weight` (shares base Vision Tower CUDA Graph & Image Feature Cache).
+    - Optional Vision Tower / Connector: `encoder.vision_model.encoder.layers.{i}.self_attn.{q_proj,k_proj,v_proj,out_proj}.lora_{A,B}.weight`, `encoder.vision_model.encoder.layers.{i}.mlp.{fc1,fc2}.lora_{A,B}.weight`, `encoder.connector.modality_projection.proj.lora_{A,B}.weight`.
+  - Sidecar `<adapter>.adapter_config.json`: `{"r": 8, "lora_alpha": 16.0, "base_model_name_or_path": "multilingual"|"vision", "temperature": [choice_t, score_t, noul_t], "temperature_by_options": {...}, "lang_temperatures": {"vi": {...}}}`. Adapters with 0 `lora_A` tensors act as zero-overhead (`0.00 ms`) calibration-only temperature overrides.

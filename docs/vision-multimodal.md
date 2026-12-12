@@ -76,14 +76,96 @@ curl -sS -X POST http://127.0.0.1:7885/v1/systemone \
 
 ### Dedicated Vision & Lifecycle Routes
 
-- `GET /v1/vision/health` — Native vision status (`mode: "native"`), loaded backend/device/dtype, and VRAM (`memory_mb`).
-- `POST /v1/vision/systemone` — Direct vision `choice` / `score` / `noul` endpoint.
-- `POST /v1/vision/step` — Low-latency single-frame stepping endpoint (`{"image": "<url|data-uri|base64>", "question": {...}}`).
-- `POST /v1/admin/models/load` / `POST /v1/admin/models/unload` with `{"model": "vision"}` — Hot-switch `device` or `quant` (`fp16`, `fp16_fast`, `w8a16`, `q8_0`, `q4_0`) or immediately unload vision weights, releasing GPU VRAM back to the host.
+- `GET /v1/vision/health` — Native vision status (`mode: "native"`), loaded backend/device/dtype, loaded `vision:<adapter>` list, and VRAM (`memory_mb`).
+- `POST /v1/vision/systemone` — Direct vision `choice` / `score` / `noul` endpoint (supports `"model": "vision:<adapter>"`).
+- `POST /v1/vision/step` — Low-latency single-frame stepping endpoint (`{"image": "<url|data-uri|base64>", "question": {...}, "model"?: "vision:<adapter>"}`).
+- `POST /v1/admin/models/load`, `/unload`, `/reload` with `{"model": "vision"}` or `{"model": "vision:<adapter>"}` — Hot-switch `device` or `quant`, load/reload/unload calibrated vision adapters, or immediately unload base vision weights to release GPU VRAM.
 
 ---
 
-## 3. Measured Hardware Benchmarks (Phase B Native Rust vs Phase A PyTorch)
+## 3. Calibrated Vision Adapters (`vision:<adapter>`: Calibration-Only & Vision LoRA)
+
+`laya-server` natively supports **both calibration-only vision adapters (`0.00 ms` overhead) and Vision LoRA + temperature calibration adapters** on CUDA (`CudaVisionBackend`) and CPU (`CpuVisionBackend`) without modifying base vision weights:
+
+- **Storage namespace**: `<loras_dir>/vision/<adapter>.safetensors` + `<loras_dir>/vision/<adapter>.adapter_config.json` (with `"base_model_name_or_path": "vision"`). Top-level adapters tagged with `"base_model_name_or_path": "vision"` are also discovered automatically and isolated from text LoRAs.
+- **Calibration-only (`mode: "calibrate"`, zero-Python native Rust)**:
+  - Runs directly inside `laya-server` (`native-rust-vision-calibrate`) reusing the already-loaded `VisionModelRunner` (zero Python startup, zero extra VRAM).
+  - Fits NLL-optimal `[choice, score, noul]`, `temperature_by_options`, and optional `lang_temperatures` overrides.
+  - At inference time, stays 100% on the base `CUgraphExec` CUDA Graph fast path (`0.00 ms` latency overhead, `0.00 MB` weight memory).
+- **Vision LoRA & LoRA + Calibration (`mode: "lora"` / `"lora+calibrate"`)**:
+  - Trained via `POST /v1/admin/train` (or MCP `laya_train` / `scripts/laya_train_worker.py`) with `"base_model": "vision"`.
+  - Freezes SigLIP + Connector (precomputing `72 KiB`/image features once for ~5× faster training & minimal VRAM) and trains FP32 LoRA weights (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` across all 20 SmolLM2 layers) over Turing-safe FP16 / BF16 base weights, restoring the best validation epoch and optionally fitting post-LoRA validation temperatures.
+  - At inference time on CUDA (`CudaVisionBackend`), SmolLM2-only Vision LoRAs **100% share the base Vision Tower CUDA Graph and GPU Image Feature LRU Cache**, applying strided `cublasGemmEx` LoRA deltas directly into the fused `QKV` / `GateUp` projections (`~+1–2 ms` fresh frame, `~9.3 ms` cached `/v1/vision/step`, `max |Δp| = 0.00000` vs PyTorch). Optional SigLIP (`q/k/v/out/fc1/fc2`) and Connector (`connector.modality_projection.proj`) LoRA keys are also supported natively in `laya-core`, `laya-cpu`, and `laya-cuda`.
+  - Automatically hot-reloads (`auto_reload: true`) into `laya-server` and serves immediately via `"model": "vision:<adapter>"` with zero contamination of base `"vision"` outputs.
+
+### Training & Querying a Calibrated Vision Adapter
+
+```bash
+# 1a. Native zero-Python Rust calibration (~2 s on GPU, 0.00 ms inference overhead)
+curl -sS -X POST http://127.0.0.1:7885/v1/admin/train \
+  -H "Content-Type: application/json" \
+  -d '{
+    "base_model": "vision",
+    "adapter_name": "asset-qa-cal",
+    "mode": "calibrate",
+    "questions": {
+      "asset_type": {
+        "type": "choice",
+        "instructions": "Classify the visual asset category.",
+        "criteria": ["qa_sheet", "tech_concept", "landscape_art"]
+      },
+      "is_pure_art": {
+        "type": "noul",
+        "instructions": "Is this clean pure artwork without overlaid text or contact-sheet grid?"
+      }
+    },
+    "jsonl": "{\"state\":{\"image\":\"https://example.com/a.jpg\"},\"labels\":{\"asset_type\":\"tech_concept\",\"is_pure_art\":true}}\n...",
+    "auto_reload": true
+  }'
+
+# 1b. GPU Vision LoRA + Validation Calibration (~36 s for 60 images / 5 epochs on RTX 2060)
+curl -sS -X POST http://127.0.0.1:7885/v1/admin/train \
+  -H "Content-Type: application/json" \
+  -d '{
+    "base_model": "vision",
+    "adapter_name": "asset-qa-lora",
+    "mode": "lora+calibrate",
+    "device": "cuda:1",
+    "rank": 8,
+    "alpha": 16,
+    "epochs": 5,
+    "lr": 0.0003,
+    "questions": { ... },
+    "jsonl": "...",
+    "auto_reload": true
+  }'
+
+# 2. Query immediately via model="vision:<adapter>" (HTTP /v1/systemone, /v1/vision/step, or MCP laya_decide)
+curl -sS -X POST http://127.0.0.1:7885/v1/systemone \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "vision:asset-qa-lora",
+    "state": {"image": "https://example.com/new_asset.jpg"},
+    "questions": { ... }
+  }'
+```
+
+### Measured End-to-End Real-World Adapter Benchmark (RTX 2060 12GB)
+
+Evaluated on a 3-class visual asset + binary pure-art QA task (60 labeled train/val images, **18 completely unseen holdout images**, live HTTP inference):
+
+| Model / Adapter | Training Mode & Time | Adapter Size | Unseen 3-Way Choice Acc | Unseen `noul` Acc | Combined Acc | Unseen NLL | Unseen ECE | Fresh `2q` Server p50 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`vision` (base)** | zero-shot | `0.00 MB` | `72.22%` | `72.22%` | `72.22%` | `0.6587` | `0.1617` | `24.44 ms` |
+| **`vision:<cal>`** | `calibrate` (**`2.0 s`** native Rust) | **`0.00 MB`** | `72.22%` | `72.22%` | `72.22%` | **`0.5934`** (`-9.9%`) | **`0.1106`** (`-31.6%`) | **`24.28 ms`** (`0.00 ms` overhead) |
+| **`vision:<lora>`** | `lora+calibrate` (**`36.0 s`** `cuda:1`) | **`6.21 MB`** (r=8) | **`94.44%`** (`+22.2 pts`) | **`100.00%`** (`+27.8 pts`) | **`97.22%`** (`+25.0 pts`) | **`0.1522`** (`-76.9%`) | **`0.0364`** (`-77.5%`) | **`26.55 ms`** (`9.28 ms` cached step) |
+
+- **PyTorch vs Live Rust CUDA parity on trained LoRA weights**: `10/10` exact agreement, **`max |Δp| = 0.00000`**.
+- **Synthetic CUDA FP16 vs CPU FP32 cross-backend parity**: `max |Δp| = 0.00170` (SmolLM2-only LoRA) and `max |Δp| = 0.00030` (SigLIP + Connector + SmolLM2 LoRA), `1q` vs `3q` shared prefix KV-cache delta `0.00000`.
+
+---
+
+## 4. Measured Hardware Benchmarks (Phase B Native Rust vs Phase A PyTorch)
 
 Measured against `thaitea/laya-vision` (`SmolVLM-201M`, 20 LM layers, `option_attention="block"`) and verified against the golden fixture [`tests/fixtures/laya_vision_smolvlm201m_golden.json`](../tests/fixtures/laya_vision_smolvlm201m_golden.json):
 
@@ -111,7 +193,7 @@ Measured against `thaitea/laya-vision` (`SmolVLM-201M`, 20 LM layers, `option_at
 
 ---
 
-## 4. Python Quickstart (`laya.load_vlm` & `StaticStep`)
+## 5. Python Quickstart (`laya.load_vlm` & `StaticStep`)
 
 For Python-native scripts or fixed-question PyTorch CUDA Graph game loops, install the optional `[vision]` extra (`pip install -e ".[vision]"` — `pillow` + `torchvision`):
 

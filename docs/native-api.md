@@ -142,7 +142,7 @@ Dry-run the language/task/LoRA router without running a forward pass.
 **Request fields:**
 - `state` *(required)* — String, JSON object, or message list.
 - `questions` *(optional)* — Object of question specs (used when `LAYA_AUTO_TASK_DETECTION` is enabled).
-- `model` *(optional)* — Explicit checkpoint (`"multilingual"`, `"english"`, `"typed-decisions"`) or `"base:lora"` (e.g. `"multilingual:vi-support"`).
+- `model` *(optional)* — Explicit checkpoint (`"multilingual"`, `"english"`, `"typed-decisions"`, `"vision"`) or `"base:lora"` (e.g. `"multilingual:vi-support"`, `"vision:asset-qa"`).
 - `task`, `lang`, `lang_guess` *(optional strings)* — Routing hints.
 
 ```bash
@@ -162,15 +162,15 @@ curl -s -X POST http://127.0.0.1:7885/v1/route \
 ### `POST /v1/systemone`
 Primary unified decision endpoint for **both text and multimodal image+text**.
 
-**Automatic Routing:**
-- Pure text (`state` has no `image`/`images`) → native text engine (`multilingual` / LoRA, `~3–4 ms` GPU).
-- Image present (`state.image`, `state.images`, top-level `image`, top-level `images`, or `model: "vision"`) → native zero-Python `vision` engine (`SmolVLM-201M`).
+- **Automatic Routing:**
+  - Pure text (`state` has no `image`/`images`) → native text engine (`multilingual` / LoRA, `~3–4 ms` GPU).
+  - Image present (`state.image`, `state.images`, top-level `image`, top-level `images`, `model: "vision"`, or `model: "vision:<adapter>"`) → native zero-Python `vision` engine (`SmolVLM-201M`, plus optional calibrated Vision LoRA / temperature adapter).
 
 **Request fields:**
 - `state` *(required for text; optional for vision if top-level `image`/`images` is provided)* — Any JSON value (text, object with optional `image`/`images`, or chat array).
 - `questions` *(required)* — Non-empty map of `question_id -> QuestionSpec`.
 - `image` / `images` *(optional, vision)* — `http(s)://` URL, `data:image/...;base64,...` data URI, or raw base64 string (or array thereof).
-- `model` *(optional)* — Checkpoint name (`"multilingual"`, `"english"`, `"typed-decisions"`, `"vision"`) or `"base:lora"`. Filesystem paths are rejected (`422`).
+- `model` *(optional)* — Checkpoint name (`"multilingual"`, `"english"`, `"typed-decisions"`, `"vision"`) or `"base:lora"` (`"multilingual:vi-support"`, `"vision:asset-qa"`). Filesystem paths are rejected (`422`).
 - `lang`, `lang_guess`, `task` *(optional strings)* — Language calibration / task routing hints.
 - `max_len` *(optional integer `16..=8192`)*, `head_max_len` *(optional integer `16..=2048`)*.
 - `min_confidence` *(optional number `0.0..=1.0` or map)*.
@@ -295,6 +295,7 @@ curl -s http://127.0.0.1:7885/v1/vision/health
   "status": "ok",
   "mode": "native",
   "loaded": ["vision"],
+  "loaded_adapters": ["vision:asset-qa"],
   "backend": "cuda-vision",
   "device": "cuda:1 (NVIDIA GeForce RTX 2060)",
   "dtype": "fp16",
@@ -306,16 +307,17 @@ curl -s http://127.0.0.1:7885/v1/vision/health
 *(Returns `{"status": "disabled", "loaded": []}` if neither `--vision-model` nor `--vision-worker-url` is configured.)*
 
 ### `POST /v1/vision/systemone`
-Identical schema to `POST /v1/systemone`, always dispatched directly to the vision engine (allows text-only prompts on `vision` without needing `model: "vision"`).
+Identical schema to `POST /v1/systemone`, always dispatched directly to the vision engine (allows text-only prompts or explicit `"model": "vision:<adapter>"`).
 
 ### `POST /v1/vision/step`
-Low-latency single-frame decision endpoint for game/agent/camera loops (uses bucketed `CUgraphExec` CUDA Graphs on GPU: `~16–22 ms` new frame, `~5.6 ms` cached frame).
+Low-latency single-frame decision endpoint for game/agent/camera loops (uses bucketed `CUgraphExec` CUDA Graphs on GPU: `~16–22 ms` new frame, `~5.6 ms` cached frame; `~9.3 ms` cached with a Vision LoRA).
 
 **Request fields:**
 - `image` or `images` (or `state.image`) — URL, data URI, or raw base64 image.
 - `question` *(required)* — Single `QuestionSpec` object (or a 1-key `questions` object).
+- `model` *(optional)* — `"vision"` or calibrated vision adapter `"vision:<adapter>"`.
 - `state` *(optional)* — Extra text context alongside the frame.
-- `max_len`, `head_max_len`, `min_confidence` *(optional)*.
+- `lang`, `max_len`, `head_max_len`, `min_confidence` *(optional)*.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7885/v1/vision/step \
@@ -354,7 +356,7 @@ curl -s -X POST http://127.0.0.1:7885/v1/vision/step \
 ## 6. Admin Model, LoRA & Vision Lifecycle Endpoints
 
 ### `GET /v1/admin/models`
-Returns all discovered and loaded text checkpoints, LoRAs, and native `vision` status.
+Returns all discovered and loaded text checkpoints, text LoRAs, native `vision`, and calibrated vision adapters (`kind: "vision_lora"` under `<loras_dir>/vision/`).
 
 ```bash
 curl -s http://127.0.0.1:7885/v1/admin/models
@@ -365,7 +367,8 @@ curl -s http://127.0.0.1:7885/v1/admin/models
   "models": [
     {"name": "multilingual", "kind": "checkpoint", "status": "loaded", "device": "cuda:0,cuda:1", "quant": "fp16", "memory_mb": 598.4},
     {"name": "multilingual:vi-support", "kind": "lora", "status": "discovered", "memory_mb": 0.0},
-    {"name": "vision", "kind": "vision", "status": "loaded", "device": "cuda:1 (NVIDIA GeForce RTX 2060)", "quant": "fp16", "backend": "cuda-vision", "memory_mb": 399.1, "idle_secs": 4}
+    {"name": "vision", "kind": "vision", "status": "loaded", "device": "cuda:1 (NVIDIA GeForce RTX 2060)", "quant": "fp16", "backend": "cuda-vision", "memory_mb": 399.1, "idle_secs": 4},
+    {"name": "vision:asset-qa", "kind": "vision_lora", "status": "loaded", "calibration_only": false, "rank": 8, "version": 1, "memory_mb": 6.21}
   ],
   "preload": "multilingual",
   "lazy_auto_load": true,
@@ -378,16 +381,16 @@ curl -s http://127.0.0.1:7885/v1/admin/models
 ```
 
 ### `POST /v1/admin/models/load`
-Load or hot-switch quantization/device for any checkpoint, LoRA (`"multilingual:my-lora"`), or `"vision"`.
+Load or hot-switch quantization/device for any checkpoint, text LoRA (`"multilingual:my-lora"`), `"vision"`, or calibrated vision adapter (`"vision:<adapter>"`).
 
 **Request fields:**
-- `model` *(required)* — Checkpoint name, `"base:lora"`, or `"vision"`.
+- `model` *(required)* — Checkpoint name, `"base:lora"`, `"vision"`, or `"vision:<adapter>"`.
 - `device` *(optional)* — e.g. `"cuda:1"`, `"cuda:0,cuda:1"`, `"cpu"`, `"webgpu"`, `"auto"`.
 - `quant` *(optional)*:
   - Text models: `"fp16"`, `"w8a16"`, `"q8_0"`, `"q4_0"`, `"fp32"`, `"auto"`.
   - Vision on CUDA: `"fp16"` (strict parity), `"fp16_fast"` (52 TFLOPS FP16-accum), `"w8a16"` / `"q8_0"` (`218 MB` weights, `-45%` VRAM).
   - Vision on CPU: `"q8_0"` (`236 MB`), `"q4_0"` (`158 MB`), `"fp32"`, `"fp16"`.
-- `path` *(optional, text checkpoints/LoRAs)* — Server-side path override (`..` rejected with `422`).
+- `path` *(optional)* — Server-side path override for checkpoints, LoRAs, or vision adapters (`..` rejected with `422`).
 
 ```bash
 # Hot-switch vision into low-VRAM W8A16 (Q8) mode on cuda:1
@@ -397,7 +400,7 @@ curl -s -X POST http://127.0.0.1:7885/v1/admin/models/load \
 ```
 
 ### `POST /v1/admin/models/unload`
-Unload a text checkpoint, LoRA, or `"vision"` — immediately freeing GPU VRAM / RAM.
+Unload a text checkpoint, text LoRA, `"vision"`, or `"vision:<adapter>"` — immediately freeing GPU VRAM / RAM.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7885/v1/admin/models/unload \
@@ -410,9 +413,9 @@ curl -s -X POST http://127.0.0.1:7885/v1/admin/models/unload \
 ```
 
 ### `POST /v1/admin/reload`
-Atomic zero-downtime `ArcSwap` reload of one or all active text checkpoints/LoRAs (empty body `{}` reloads all active models; also triggered by sending `SIGHUP` to `laya-server`).
+Atomic zero-downtime hot-reload of one or all active text checkpoints/LoRAs and loaded vision adapters (empty body `{}` reloads all active models & vision adapters; also triggered by sending `SIGHUP` to `laya-server`).
 
-**Request fields (all optional):** `model`, `device`, `quant`, `path`.
+**Request fields (all optional):** `model` (supports `"multilingual:vi-support"`, `"vision"`, `"vision:<adapter>"`), `device`, `quant`, `path`.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7885/v1/admin/reload \
@@ -472,11 +475,11 @@ Launch and monitor asynchronous **Calibration**, **LoRA**, **LoRA + Calibrate**,
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `adapter_name` | `string` | *(required)* | Output adapter/checkpoint name (alphanumeric, `-`, `_`, `.`) |
-| `base_model` | `string` | `"multilingual"` | Base checkpoint to adapt |
-| `mode` | `string` | `"lora+calibrate"` | `"calibrate"`, `"lora"`, `"lora+calibrate"`, or `"finetune"` |
-| `device` | `string` | `"auto"` | Training device (`"auto"`, `"cuda:0"`, `"cpu"`) |
+| `base_model` | `string` | `"multilingual"` | Base checkpoint to adapt (`"multilingual"`, `"english"`, `"typed-decisions"`, or `"vision"`) |
+| `mode` | `string` | `"lora+calibrate"` | `"calibrate"` (zero-Python native Rust for `vision`), `"lora"`, `"lora+calibrate"`, or `"finetune"` *(text checkpoints only)* |
+| `device` | `string` | `"auto"` | Training device (`"auto"`, `"cuda:0"`, `"cuda:1"`, `"cpu"`) |
 | `questions` | `object` | `null` | `QuestionSpec` map (required for CSV/JSONL unless inferred from dataset) |
-| `csv` / `jsonl` / `dataset_name` | `string` | `null` | Inline UTF-8/BOM CSV, inline JSONL, or saved feedback dataset name |
+| `csv` / `jsonl` / `dataset_name` | `string` | `null` | Inline UTF-8/BOM CSV (supports `image` column for vision), inline JSONL (`state.image` or top-level `image`), or saved feedback dataset name |
 | `rank` | `integer` | `8` | LoRA rank |
 | `alpha` | `number` | `16.0` | LoRA scaling alpha |
 | `epochs` | `integer` | `3` | Training epochs |
