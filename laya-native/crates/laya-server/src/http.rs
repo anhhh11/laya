@@ -30,9 +30,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_VISION_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRAIN_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DRAIN_AFTER_413: usize = 4 * 1024 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const VISION_PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 const REFUSED_KEYS: &[&str] = &["hooks", "image", "audio", "video", "diagnostics"];
 
 #[cfg(feature = "embed-playground")]
@@ -60,6 +62,7 @@ pub struct ServerHttpConfig {
     pub allow_model_download: bool,
     pub runtime_assets_dir: Option<PathBuf>,
     pub datasets_dir: Option<PathBuf>,
+    pub vision_worker_url: Option<String>,
 }
 
 impl Default for ServerHttpConfig {
@@ -70,6 +73,7 @@ impl Default for ServerHttpConfig {
             allow_model_download: false,
             runtime_assets_dir: None,
             datasets_dir: None,
+            vision_worker_url: None,
         }
     }
 }
@@ -107,6 +111,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/route", post(handle_route))
         .route("/v1/systemone", post(handle_systemone))
         .route("/v1/systemone/batch", post(handle_systemone_batch))
+        .route("/v1/vision/health", get(handle_vision_health))
+        .route("/v1/vision/systemone", post(handle_vision_systemone))
+        .route("/v1/vision/step", post(handle_vision_step))
         .route("/v1/admin/models", get(handle_admin_models))
         .route("/v1/admin/models/load", post(handle_admin_load))
         .route("/v1/admin/models/unload", post(handle_admin_unload))
@@ -562,13 +569,22 @@ async fn handle_systemone(State(state): State<Arc<AppState>>, req: Request) -> R
     let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
         return busy_503_response();
     };
-    let val = match read_capped_json_body(req, false).await {
+    let limit = if state.cfg.vision_worker_url.is_some() {
+        MAX_VISION_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    let val = match read_capped_json_body_with_limit(req, false, limit).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     let Some(obj) = val.as_object() else {
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Body must be a JSON object.");
     };
+
+    if is_vision_payload(obj) {
+        return forward_vision_http(&state, "POST", "/v1/systemone", Some(&val)).await;
+    }
 
     let opts = match parse_common_predict_options(obj, state.manager.cfg.jev_strict) {
         Ok(o) => o,
@@ -643,13 +659,22 @@ async fn handle_systemone_batch(State(state): State<Arc<AppState>>, req: Request
     let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
         return busy_503_response();
     };
-    let val = match read_capped_json_body(req, false).await {
+    let limit = if state.cfg.vision_worker_url.is_some() {
+        MAX_VISION_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    let val = match read_capped_json_body_with_limit(req, false, limit).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     let Some(obj) = val.as_object() else {
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Body must be a JSON object.");
     };
+
+    if is_vision_payload(obj) {
+        return forward_vision_http(&state, "POST", "/v1/systemone/batch", Some(&val)).await;
+    }
 
     let base_opts = match parse_common_predict_options(obj, state.manager.cfg.jev_strict) {
         Ok(o) => o,
@@ -827,18 +852,25 @@ async fn handle_admin_models(State(state): State<Arc<AppState>>, headers: Header
     if !is_authorized(&headers, state.cfg.api_key.as_deref()) {
         return unauthorized_response();
     }
-    let models = state.manager.catalog_snapshot().await;
+    let mut models_val = serde_json::to_value(state.manager.catalog_snapshot().await)
+        .unwrap_or_else(|_| json!([]));
+    if let Some(vision_entries) = fetch_vision_admin_models(&state).await
+        && let Some(arr) = models_val.as_array_mut()
+    {
+        arr.extend(vision_entries);
+    }
     let cfg = &state.manager.cfg;
     json_response(
         StatusCode::OK,
         &json!({
-            "models": models,
+            "models": models_val,
             "preload": cfg.preload_spec,
             "lazy_auto_load": cfg.lazy_auto_load,
             "max_loaded": cfg.max_loaded,
             "idle_unload_secs": cfg.idle_unload_secs,
             "default_device": cfg.default_device,
             "default_quant": cfg.default_quant.as_str(),
+            "vision_enabled": state.cfg.vision_worker_url.is_some(),
         }),
     )
 }
@@ -858,6 +890,9 @@ async fn handle_admin_load(State(state): State<Arc<AppState>>, req: Request) -> 
     let Some(model) = parsed.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "'model' is required.");
     };
+    if is_vision_model_name(model) {
+        return forward_vision_http(&state, "POST", "/v1/admin/models/load", Some(&json!({}))).await;
+    }
     let quant_opt = match parsed.quant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(q) => match q.parse::<QuantFormat>() {
@@ -917,6 +952,9 @@ async fn handle_admin_unload(State(state): State<Arc<AppState>>, req: Request) -
     else {
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "'model' is required.");
     };
+    if is_vision_model_name(model) {
+        return forward_vision_http(&state, "POST", "/v1/admin/models/unload", Some(&json!({}))).await;
+    }
     let removed = state.manager.unload_model(model).await;
     let models = state.manager.catalog_snapshot().await;
     json_response(
@@ -1624,4 +1662,261 @@ async fn serve_disk_file(path: &Path, content_type: &'static str) -> Response {
             format!("Failed to read '{}': {e}", path.display()),
         ),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local Vision Sidecar Proxy (Phase A: image URL / base64 + optional text)
+// ---------------------------------------------------------------------------------------------
+
+pub(crate) fn is_vision_model_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "vision"
+        || lower == "laya-vision"
+        || lower.starts_with("vision:")
+        || lower.starts_with("laya-vision-")
+}
+
+fn value_has_image(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => {
+            m.get("image").is_some_and(|x| !x.is_null())
+                || m.get("images")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty())
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_vision_payload(obj: &Map<String, Value>) -> bool {
+    if obj.get("image").is_some_and(|x| !x.is_null())
+        || obj
+            .get("images")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    {
+        return true;
+    }
+    if let Some(m) = obj.get("model").and_then(Value::as_str)
+        && is_vision_model_name(m)
+    {
+        return true;
+    }
+    if obj.get("state").is_some_and(value_has_image) {
+        return true;
+    }
+    if obj
+        .get("states")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(value_has_image))
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) async fn proxy_vision_json(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> std::result::Result<(u16, Value), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rest = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("Vision worker URL must start with http://, got '{base_url}'"))?;
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let body_bytes = match body {
+        Some(v) => serde_json::to_vec(v).map_err(|e| format!("encode json: {e}"))?,
+        None => Vec::new(),
+    };
+
+    let io_fut = async {
+        let mut stream = tokio::net::TcpStream::connect(host_port)
+            .await
+            .map_err(|e| format!("connect vision worker {host_port}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+
+        let mut req_head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n"
+        );
+        if !body_bytes.is_empty() || method == "POST" {
+            req_head.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body_bytes.len()
+            ));
+        }
+        req_head.push_str("\r\n");
+
+        stream
+            .write_all(req_head.as_bytes())
+            .await
+            .map_err(|e| format!("write headers: {e}"))?;
+        if !body_bytes.is_empty() {
+            stream
+                .write_all(&body_bytes)
+                .await
+                .map_err(|e| format!("write body: {e}"))?;
+        }
+        stream.flush().await.ok();
+
+        let mut raw_resp = Vec::new();
+        stream
+            .read_to_end(&mut raw_resp)
+            .await
+            .map_err(|e| format!("read response: {e}"))?;
+
+        let Some(hdr_end) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err("Malformed HTTP response from vision worker.".into());
+        };
+        let head_str = String::from_utf8_lossy(&raw_resp[..hdr_end]);
+        let mut lines = head_str.lines();
+        let status_line = lines.next().ok_or("Empty HTTP status line.")?;
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("Invalid HTTP status line '{status_line}'"))?;
+
+        let mut is_chunked = false;
+        let mut content_len: Option<usize> = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vl = v.trim().to_ascii_lowercase();
+                if kl == "transfer-encoding" && vl.contains("chunked") {
+                    is_chunked = true;
+                } else if kl == "content-length"
+                    && let Ok(n) = vl.parse::<usize>()
+                {
+                    content_len = Some(n);
+                }
+            }
+        }
+
+        let body_slice = &raw_resp[hdr_end + 4..];
+        let payload_bytes = if is_chunked {
+            decode_http1_chunked(body_slice)?
+        } else if let Some(cl) = content_len {
+            body_slice[..cl.min(body_slice.len())].to_vec()
+        } else {
+            body_slice.to_vec()
+        };
+
+        let val: Value = serde_json::from_slice(&payload_bytes).unwrap_or_else(|_| {
+            json!({ "detail": String::from_utf8_lossy(&payload_bytes).trim().to_string() })
+        });
+        Ok((status_code, val))
+    };
+
+    tokio::time::timeout(timeout, io_fut)
+        .await
+        .map_err(|_| format!("Vision worker timed out after {}s", timeout.as_secs()))?
+}
+
+fn decode_http1_chunked(mut buf: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while !buf.is_empty() {
+        let Some(crlf) = buf.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_hex = String::from_utf8_lossy(&buf[..crlf]);
+        let clean_hex = size_hex.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(clean_hex, 16)
+            .map_err(|_| format!("Invalid chunk length '{clean_hex}'"))?;
+        buf = &buf[crlf + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if buf.len() < chunk_len {
+            return Err("Truncated chunked body from vision worker.".into());
+        }
+        out.extend_from_slice(&buf[..chunk_len]);
+        buf = &buf[chunk_len..];
+        if buf.starts_with(b"\r\n") {
+            buf = &buf[2..];
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn fetch_vision_admin_models(state: &Arc<AppState>) -> Option<Vec<Value>> {
+    let base = state.cfg.vision_worker_url.as_deref()?;
+    match proxy_vision_json(base, "GET", "/v1/admin/models", None, Duration::from_millis(1500)).await {
+        Ok((200, val)) => val.get("models").and_then(Value::as_array).cloned(),
+        _ => None,
+    }
+}
+
+async fn forward_vision_http(
+    state: &Arc<AppState>,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Response {
+    let Some(base) = state.cfg.vision_worker_url.as_deref() else {
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Image inputs require a local vision worker (--vision-worker-url / LAYA_VISION_WORKER_URL).",
+        );
+    };
+    let t0 = Instant::now();
+    match proxy_vision_json(base, method, path, body, VISION_PROXY_TIMEOUT).await {
+        Ok((code, val)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut resp = json_response(status, &val);
+            if status.is_success() {
+                let ms = val
+                    .get("infer_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0);
+                attach_inference_headers(&mut resp, ms);
+            }
+            resp
+        }
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("Vision worker error: {e}")),
+    }
+}
+
+async fn handle_vision_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !is_authorized(&headers, state.cfg.api_key.as_deref()) {
+        return unauthorized_response();
+    }
+    if state.cfg.vision_worker_url.is_none() {
+        return json_response(
+            StatusCode::OK,
+            &json!({ "status": "disabled", "loaded": [] }),
+        );
+    }
+    forward_vision_http(&state, "GET", "/health", None).await
+}
+
+async fn handle_vision_systemone(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    if !is_authorized(req.headers(), state.cfg.api_key.as_deref()) {
+        return unauthorized_response();
+    }
+    let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
+        return busy_503_response();
+    };
+    let val = match read_capped_json_body_with_limit(req, false, MAX_VISION_BODY_BYTES).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    forward_vision_http(&state, "POST", "/v1/systemone", Some(&val)).await
+}
+
+async fn handle_vision_step(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    if !is_authorized(req.headers(), state.cfg.api_key.as_deref()) {
+        return unauthorized_response();
+    }
+    let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
+        return busy_503_response();
+    };
+    let val = match read_capped_json_body_with_limit(req, false, MAX_VISION_BODY_BYTES).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    forward_vision_http(&state, "POST", "/v1/vision/step", Some(&val)).await
 }

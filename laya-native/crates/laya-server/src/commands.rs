@@ -174,6 +174,9 @@ pub struct ServeArgs {
     pub jev_strict: bool,
     #[arg(long, env = "LAYA_ALLOW_MODEL_DOWNLOAD", default_value_t = false)]
     pub allow_model_download: bool,
+    /// Optional local Vision sidecar URL (e.g. `http://127.0.0.1:7886`) for image+text `/v1/systemone` requests
+    #[arg(long, env = "LAYA_VISION_WORKER_URL")]
+    pub vision_worker_url: Option<String>,
     #[arg(long, default_value_t = false)]
     pub download: bool,
 }
@@ -1070,12 +1073,20 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let vision_worker_url = args
+        .vision_worker_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string());
+
     let http_cfg = ServerHttpConfig {
         api_key,
         max_concurrent: args.max_concurrent,
         allow_model_download: args.allow_model_download,
         runtime_assets_dir: find_runtime_assets_dir(),
         datasets_dir: args.datasets_dir.clone(),
+        vision_worker_url: vision_worker_url.clone(),
     };
 
     let app_state = AppState::new(Arc::clone(&mgr), batcher, http_cfg);
@@ -1108,10 +1119,11 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
     let local_addr = listener.local_addr()?;
 
     eprintln!(
-        "[laya-server] listening on http://{local_addr} | loaded={:?} | preload={} | lazy_auto_load={} | playground=http://{local_addr}/playground",
+        "[laya-server] listening on http://{local_addr} | loaded={:?} | preload={} | lazy_auto_load={} | vision_worker={} | playground=http://{local_addr}/playground",
         mgr.loaded_names(),
         args.preload,
         args.lazy_auto_load,
+        vision_worker_url.as_deref().unwrap_or("disabled"),
     );
 
     let listener = listener.tap_io(|tcp_stream| {
@@ -1344,12 +1356,17 @@ pub async fn run_mcp(args: McpArgs) -> Result<()> {
 
     let mgr = ModelManager::new(mgr_cfg).await?;
     let batcher = NativeBatcher::new(Arc::clone(&mgr), 1.0, 16);
+    let vision_worker_url = std::env::var("LAYA_VISION_WORKER_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
     let http_cfg = ServerHttpConfig {
         api_key: None,
         max_concurrent: 64,
         allow_model_download: false,
         runtime_assets_dir: None,
         datasets_dir: args.datasets_dir,
+        vision_worker_url,
     };
     let app_state = AppState::new(mgr, batcher, http_cfg);
     run_mcp_stdio_loop(McpStdioTarget::Local(app_state)).await

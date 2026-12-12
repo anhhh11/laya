@@ -3,7 +3,10 @@
 //! - `stdio` transport via `laya-server mcp` (in-process local engine OR `--remote URL` HTTP proxy)
 
 use crate::backends::discover_host_backends;
-use crate::http::{AppState, execute_batch_inference};
+use crate::http::{
+    AppState, execute_batch_inference, fetch_vision_admin_models, is_vision_model_name,
+    is_vision_payload, proxy_vision_json,
+};
 use crate::trainer::{TrainJobRequest, parse_optional_min_conf};
 use laya_core::{
     LayaError, MinConfidenceSpec, PredictOptions, QuantFormat, Result, lang::BUNDLE_REPO,
@@ -232,6 +235,28 @@ async fn execute_tool_call(
 ) -> std::result::Result<Value, String> {
     match tool_name {
         "laya_decide" => {
+            if is_vision_payload(&args) {
+                let base = state.cfg.vision_worker_url.as_deref().ok_or_else(|| {
+                    "Image inputs require a vision worker (--vision-worker-url).".to_string()
+                })?;
+                let payload = Value::Object(args);
+                let (code, val) = proxy_vision_json(
+                    base,
+                    "POST",
+                    "/v1/systemone",
+                    Some(&payload),
+                    std::time::Duration::from_secs(30),
+                )
+                .await?;
+                if (200..300).contains(&code) {
+                    return Ok(val);
+                }
+                return Err(val
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Vision worker HTTP {code}: {val}")));
+            }
             let state_val = args
                 .get("state")
                 .filter(|v| !v.is_null())
@@ -285,6 +310,28 @@ async fn execute_tool_call(
             Ok(res)
         }
         "laya_decide_batch" => {
+            if is_vision_payload(&args) {
+                let base = state.cfg.vision_worker_url.as_deref().ok_or_else(|| {
+                    "Image inputs require a vision worker (--vision-worker-url).".to_string()
+                })?;
+                let payload = Value::Object(args);
+                let (code, val) = proxy_vision_json(
+                    base,
+                    "POST",
+                    "/v1/systemone/batch",
+                    Some(&payload),
+                    std::time::Duration::from_secs(30),
+                )
+                .await?;
+                if (200..300).contains(&code) {
+                    return Ok(val);
+                }
+                return Err(val
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Vision worker HTTP {code}: {val}")));
+            }
             let states_arr = args
                 .get("states")
                 .and_then(Value::as_array)
@@ -376,16 +423,23 @@ async fn execute_tool_call(
             Ok(Value::Object(out))
         }
         "laya_models" => {
-            let models = state.manager.catalog_snapshot().await;
+            let mut models_val = serde_json::to_value(state.manager.catalog_snapshot().await)
+                .unwrap_or_else(|_| json!([]));
+            if let Some(vision_entries) = fetch_vision_admin_models(state).await
+                && let Some(arr) = models_val.as_array_mut()
+            {
+                arr.extend(vision_entries);
+            }
             let cfg = &state.manager.cfg;
             Ok(json!({
-                "models": models,
+                "models": models_val,
                 "preload": cfg.preload_spec,
                 "lazy_auto_load": cfg.lazy_auto_load,
                 "max_loaded": cfg.max_loaded,
                 "idle_unload_secs": cfg.idle_unload_secs,
                 "default_device": cfg.default_device,
                 "default_quant": cfg.default_quant.as_str(),
+                "vision_enabled": state.cfg.vision_worker_url.is_some(),
             }))
         }
         "laya_load_model" => {
@@ -395,6 +449,23 @@ async fn execute_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "'model' is required.".to_string())?;
+            if is_vision_model_name(model) {
+                let base = state.cfg.vision_worker_url.as_deref().ok_or_else(|| {
+                    "Vision worker is not configured (--vision-worker-url).".to_string()
+                })?;
+                let (code, val) = proxy_vision_json(
+                    base,
+                    "POST",
+                    "/v1/admin/models/load",
+                    Some(&json!({})),
+                    std::time::Duration::from_secs(30),
+                )
+                .await?;
+                if (200..300).contains(&code) {
+                    return Ok(val);
+                }
+                return Err(format!("Vision load HTTP {code}: {val}"));
+            }
             let quant_opt = match args
                 .get("quant")
                 .and_then(Value::as_str)
@@ -428,6 +499,23 @@ async fn execute_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "'model' is required.".to_string())?;
+            if is_vision_model_name(model) {
+                let base = state.cfg.vision_worker_url.as_deref().ok_or_else(|| {
+                    "Vision worker is not configured (--vision-worker-url).".to_string()
+                })?;
+                let (code, val) = proxy_vision_json(
+                    base,
+                    "POST",
+                    "/v1/admin/models/unload",
+                    Some(&json!({})),
+                    std::time::Duration::from_secs(15),
+                )
+                .await?;
+                if (200..300).contains(&code) {
+                    return Ok(val);
+                }
+                return Err(format!("Vision unload HTTP {code}: {val}"));
+            }
             let removed = state.manager.unload_model(model).await;
             let models = state.manager.catalog_snapshot().await;
             Ok(json!({
@@ -543,14 +631,16 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "laya_decide",
-            "description": "Run fast (~3.7ms) calibrated System-1 structured decision inference (choice, score, noul) on a single state, with optional base:lora routing and min_confidence abstention gating.",
+            "description": "Run fast calibrated System-1 structured decision inference (choice, score, noul) on text or image+text states (supports image URLs, data URIs, base64, base:lora routing, and min_confidence gating).",
             "inputSchema": {
                 "type": "object",
                 "required": ["state", "questions"],
                 "properties": {
-                    "state": { "description": "Input context (string, JSON object, or chat message array)." },
+                    "state": { "description": "Input context (string, JSON object optionally containing 'image'/'images' URL or base64, or chat message array)." },
+                    "image": { "type": "string", "description": "Optional image URL (http/https), data:image/...;base64,... URI, or raw base64 string (routes to vision model)." },
+                    "images": { "type": "array", "items": { "type": "string" }, "description": "Optional array of image URLs or base64 strings." },
                     "questions": { "type": "object", "description": "Non-empty map of question_id -> {type: choice|score|noul, instructions, criteria}." },
-                    "model": { "type": "string", "description": "Optional checkpoint ('multilingual', 'english', 'typed-decisions') or 'base:lora' ('multilingual:vi-support')." },
+                    "model": { "type": "string", "description": "Optional checkpoint ('multilingual', 'vision', 'english', 'typed-decisions') or 'base:lora' ('multilingual:vi-support')." },
                     "min_confidence": { "description": "Optional abstention threshold in [0.0, 1.0] or bucket map." },
                     "lang": { "type": "string", "description": "Optional ISO language code (e.g. 'vi', 'en') for per-language temperature calibration." }
                 }

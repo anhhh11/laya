@@ -155,13 +155,23 @@ table.mtbl{width:100%;border-collapse:collapse;font-size:12px}
 <main class="wb">
 <section class="pane">
 <div class="phead">
-<div class="row"><button class="chip active" type="button" data-p="vn_support" onclick="loadPreset('vn_support')">VN Support</button><button class="chip" type="button" data-p="en_triage" onclick="loadPreset('en_triage')">EN Triage</button><button class="chip" type="button" data-p="fraud_gate" onclick="loadPreset('fraud_gate')">Fraud Gate</button><button class="chip" type="button" data-p="custom" onclick="loadPreset('custom')">Custom</button></div>
+<div class="row"><button class="chip active" type="button" data-p="vn_support" onclick="loadPreset('vn_support')">VN Support</button><button class="chip" type="button" data-p="en_triage" onclick="loadPreset('en_triage')">EN Triage</button><button class="chip" type="button" data-p="fraud_gate" onclick="loadPreset('fraud_gate')">Fraud Gate</button><button class="chip" type="button" data-p="vision_demo" onclick="loadPreset('vision_demo')">Vision</button><button class="chip" type="button" data-p="custom" onclick="loadPreset('custom')">Custom</button></div>
 <span id="mBdg" class="bdg">POST /v1/systemone</span>
 </div>
 <div class="pbody">
-<div>
+<div id="stWrap">
 <div class="sh"><span class="slbl">State</span><div class="row"><span id="stBdg" class="bdg">Text</span><span id="stLen" class="mono mu s11">0 chars</span></div></div>
-<textarea id="stIn" class="code" rows="3" placeholder="Paste customer text or JSON object..." oninput="onStateInput()"></textarea>
+<textarea id="stIn" class="code" rows="3" placeholder="Paste text, JSON object, or Ctrl+V screenshot..." oninput="onStateInput()"></textarea>
+<div class="row" style="margin-top:6px;gap:6px">
+<input id="imgUrl" type="text" class="mono s115" style="flex:1;height:28px" placeholder="Optional image URL (https://...) or Upload / Paste image" oninput="onImgUrlInput()">
+<input id="imgFile" type="file" accept="image/*" class="hide" onchange="onImgFile(this.files)">
+<button class="btn btn-xs" type="button" onclick="$('imgFile').click()" title="Attach local image (base64)">Upload Image</button>
+<button id="imgClr" class="btn btn-xs hide" type="button" onclick="clearAttachedImg()" title="Remove attached image">×</button>
+</div>
+<div id="imgPrevW" class="row hide" style="margin-top:6px;gap:8px;align-items:center">
+<img id="imgPrev" alt="preview" style="height:44px;max-width:96px;object-fit:cover;border-radius:6px;border:1px solid var(--bd)">
+<span id="imgMeta" class="mono mu s11"></span>
+</div>
 </div>
 <div class="col" style="flex:1;min-height:0">
 <div class="sh">
@@ -335,11 +345,20 @@ const PRESETS = {
       velocity_anomaly: { type: "noul", instructions: "Abnormal short-window velocity on a new account." }
     }
   },
+  vision_demo: {
+    state: "Customer says the delivered package arrived damaged.",
+    imageUrl: "",
+    questions: {
+      damage: { type: "score", instructions: "How much damage does the item show?", criteria: ["none", "cosmetic: scratches or dents", "functional: parts broken or missing", "destroyed"] },
+      category: { type: "choice", instructions: "What kind of item is this?", criteria: ["electronics", "clothing", "furniture", "food", "other"] },
+      outdoors: { type: "noul", instructions: "Was the photo taken outdoors?" }
+    }
+  },
   custom: { state: "", questions: { category: { type: "choice", instructions: "Classify into the best label.", criteria: { option_a: "First label", option_b: "Second label" } } } }
 };
 const SLOTS = [["weights","Weights *",".layaq / .safetensors",".safetensors,.layaq,.bin"],["tokenizer","Tokenizer *","tokenizer.json",".json"],["config","Config","auto-detect",".json"],["agentConfig","Agent Cfg","defaults",".json"],["lora","LoRA","optional",".safetensors,.bin"]];
 let mode = "server", rtab = "results", ctab = "js", qview = "builder", qModel = [], lastRaw = null, sdkMod = null, bEng = null, fetchCtrl = null;
-let lastRun = null, fbCount = 0, preState = null, jobsList = [], activeJobId = null, jobTimer = null;
+let lastRun = null, fbCount = 0, preState = null, jobsList = [], activeJobId = null, jobTimer = null, imgDataUri = "", imgLabel = "";
 const trData = { kind: null, text: "", datasetName: "", rows: 0, name: "" };
 const files = { weights: null, tokenizer: null, config: null, agentConfig: null, pendingLora: null };
 const $ = (id) => document.getElementById(id);
@@ -395,12 +414,55 @@ function onModelChange() { const c = $("mSel").value === "__custom__"; hide("mCu
 function pickModel(n) { const s = $("mSel"); if ([...s.options].some((o) => o.value === n)) s.value = n; else { s.value = "__custom__"; $("mCus").value = n; } onModelChange(); }
 function syncAdp(v) { $("bAdp").value = v; $("bTopAdp").value = v; updateSnippets(); }
 
-function detectState() {
-  const raw = $("stIn").value, t = raw.trim();
-  if ((t[0] === "{" && t.endsWith("}")) || (t[0] === "[" && t.endsWith("]"))) { try { return { val: JSON.parse(t), isJson: true }; } catch (_) {} }
-  return { val: raw, isJson: false };
+function activeImgRef() {
+  if (imgDataUri) return imgDataUri;
+  const u = ($("imgUrl")?.value || "").trim();
+  return u ? u : "";
 }
-function onStateInput() { const { isJson } = detectState(); setBdg("stBdg", isJson ? "vi" : "", isJson ? "JSON" : "Text"); $("stLen").textContent = `${$("stIn").value.length} chars`; updateSnippets(); }
+function syncImgPreview() {
+  const ref = activeImgRef(), has = Boolean(ref);
+  hide("imgClr", !has);
+  hide("imgPrevW", !has);
+  if (has) {
+    $("imgPrev").src = ref;
+    $("imgMeta").textContent = imgDataUri ? `${imgLabel || "uploaded image"} (${fmtB(Math.round(imgDataUri.length * 0.75))})` : ref.slice(0, 72);
+  }
+  onStateInput();
+}
+function onImgUrlInput() { if ($("imgUrl").value.trim()) { imgDataUri = ""; imgLabel = ""; } syncImgPreview(); }
+function onImgFile(list) {
+  const f = list && list[0]; if (!f) return;
+  const fr = new FileReader();
+  fr.onload = () => { imgDataUri = String(fr.result || ""); imgLabel = f.name || "image"; $("imgUrl").value = ""; syncImgPreview(); };
+  fr.readAsDataURL(f);
+}
+function clearAttachedImg() { imgDataUri = ""; imgLabel = ""; $("imgUrl").value = ""; $("imgFile").value = ""; syncImgPreview(); }
+document.addEventListener("paste", (e) => {
+  const items = e.clipboardData?.items; if (!items) return;
+  for (const it of items) {
+    if (it.type && it.type.startsWith("image/")) {
+      const f = it.getAsFile(); if (f) { onImgFile([f]); break; }
+    }
+  }
+});
+
+function detectState() {
+  const raw = $("stIn").value, t = raw.trim(), img = activeImgRef();
+  let val = raw, isJson = false;
+  if ((t[0] === "{" && t.endsWith("}")) || (t[0] === "[" && t.endsWith("]"))) { try { val = JSON.parse(t); isJson = true; } catch (_) {} }
+  if (img) {
+    if (isJson && val && typeof val === "object" && !Array.isArray(val)) return { val: { ...val, image: img }, isJson: true, hasImage: true };
+    return { val: t ? { image: img, text: raw } : { image: img }, isJson: true, hasImage: true };
+  }
+  return { val, isJson, hasImage: false };
+}
+function onStateInput() {
+  const { isJson, hasImage } = detectState();
+  if (hasImage) setBdg("stBdg", "ac", $("stIn").value.trim() ? "Image + Text" : "Image");
+  else setBdg("stBdg", isJson ? "vi" : "", isJson ? "JSON" : "Text");
+  $("stLen").textContent = `${$("stIn").value.length} chars`;
+  updateSnippets();
+}
 
 function objToQ(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return [];
@@ -476,7 +538,7 @@ function setQView(v) {
 }
 function onQJsonInput() { try { const p = JSON.parse($("qJson").value); if (!p || typeof p !== "object" || Array.isArray(p)) throw 0; qModel = objToQ(p); hide("qErr", true); $("qHdr").textContent = `Questions (${qModel.length})`; updateSnippets(); } catch (_) { hide("qErr", false); } }
 function parseInput() { const { val: stateVal } = detectState(), q = qview === "json" ? JSON.parse($("qJson").value) : qToObj(qModel); if (!q || typeof q !== "object" || Array.isArray(q) || !Object.keys(q).length) throw new Error("Add at least one valid question."); return { stateVal, questionsVal: q }; }
-function loadPreset(name) { const p = PRESETS[name]; if (!p) return; document.querySelectorAll(".chip[data-p]").forEach((c) => c.classList.toggle("active", c.dataset.p === name)); $("stIn").value = p.state; qModel = objToQ(p.questions); renderQ(); syncQ(); onStateInput(); if (name === "custom") $("stIn").focus(); }
+function loadPreset(name) { const p = PRESETS[name]; if (!p) return; document.querySelectorAll(".chip[data-p]").forEach((c) => c.classList.toggle("active", c.dataset.p === name)); $("stIn").value = p.state; if (p.imageUrl !== undefined) { imgDataUri = ""; imgLabel = ""; $("imgUrl").value = p.imageUrl; } else { clearAttachedImg(); } qModel = objToQ(p.questions); renderQ(); syncQ(); syncImgPreview(); if (name === "custom") $("stIn").focus(); }
 
 async function refreshHealth() {
   try {
