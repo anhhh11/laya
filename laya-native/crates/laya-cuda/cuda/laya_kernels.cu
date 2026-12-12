@@ -1952,3 +1952,464 @@ extern "C" __global__ void laya_vis_add_bias_f32(
         x[idx] += bias[d];
     }
 }
+
+// =============================================================================================
+// Vision Optimization Kernels: GPU Lanczos-3 + Patch Unfold, Fused GQA, Prefix KV-Cache, Q8 Emb
+// =============================================================================================
+
+extern "C" __global__ void laya_vis_lanczos_v_u8_to_f32(
+    const uint8_t* __restrict__ src_rgb,
+    float* __restrict__ tmp_rgb,
+    const int* __restrict__ row_lo,
+    const int* __restrict__ row_len,
+    const int* __restrict__ row_off,
+    const float* __restrict__ weights,
+    int S,
+    int W
+) {
+    int total = S * W;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int i = idx / W;
+    int q = idx - i * W;
+    int lo = row_lo[i];
+    int len = row_len[i];
+    int off = row_off[i];
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    for (int k = 0; k < len; ++k) {
+        float c = weights[off + k];
+        const uint8_t* p = src_rgb + (static_cast<size_t>(lo + k) * W + q) * 3;
+        r += c * static_cast<float>(p[0]);
+        g += c * static_cast<float>(p[1]);
+        b += c * static_cast<float>(p[2]);
+    }
+    float* dst = tmp_rgb + static_cast<size_t>(idx) * 3;
+    dst[0] = r;
+    dst[1] = g;
+    dst[2] = b;
+}
+
+extern "C" __global__ void laya_vis_lanczos_h_unfold_f16(
+    const float* __restrict__ tmp_rgb,
+    half* __restrict__ patches_dst,
+    const int* __restrict__ col_lo,
+    const int* __restrict__ col_len,
+    const int* __restrict__ col_off,
+    const float* __restrict__ weights,
+    int S,
+    int W,
+    int P
+) {
+    int total = S * S;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int i = idx / S;
+    int j = idx - i * S;
+    int lo = col_lo[j];
+    int len = col_len[j];
+    int off = col_off[j];
+    const float* row_base = tmp_rgb + static_cast<size_t>(i) * W * 3;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    for (int k = 0; k < len; ++k) {
+        float c = weights[off + k];
+        const float* p = row_base + (lo + k) * 3;
+        r += c * p[0];
+        g += c * p[1];
+        b += c * p[2];
+    }
+    const float inv = 1.0f / 127.5f;
+    half hr = __float2half_rn((fminf(fmaxf(rintf(r), 0.0f), 255.0f) - 127.5f) * inv);
+    half hg = __float2half_rn((fminf(fmaxf(rintf(g), 0.0f), 255.0f) - 127.5f) * inv);
+    half hb = __float2half_rn((fminf(fmaxf(rintf(b), 0.0f), 255.0f) - 127.5f) * inv);
+
+    int grid = S / P;
+    int p_idx = (i / P) * grid + (j / P);
+    int intra = (i % P) * P + (j % P);
+    int pp = P * P;
+    half* dst = patches_dst + static_cast<size_t>(p_idx) * (3 * pp);
+    dst[intra] = hr;
+    dst[pp + intra] = hg;
+    dst[2 * pp + intra] = hb;
+}
+
+extern "C" __global__ void laya_vis_emb_splice_q8_f16(
+    const int* __restrict__ tok_or_img,
+    const int8_t* __restrict__ emb_i8,
+    const float* __restrict__ emb_scale,
+    const half* __restrict__ img_feats,
+    half* __restrict__ out,
+    int M,
+    int D,
+    int vocab
+) {
+    int total = M * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int m = idx / D;
+    int d = idx - m * D;
+    int code = tok_or_img[m];
+    if (code < 0) {
+        int slot = -code - 1;
+        out[idx] = img_feats[static_cast<size_t>(slot) * D + d];
+    } else {
+        int tid = code < vocab ? code : (vocab - 1);
+        float v = static_cast<float>(emb_i8[static_cast<size_t>(tid) * D + d]) * emb_scale[tid];
+        out[idx] = __float2half_rn(v);
+    }
+}
+
+extern "C" __global__ void laya_vis_rope_gqa_packed_f16(
+    half* __restrict__ qkv,
+    const int* __restrict__ pos_ids,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    int M,
+    int Hq,
+    int Hkv,
+    int Dh
+) {
+    int half_d = Dh >> 1;
+    int stride = (Hq + 2 * Hkv) * Dh;
+    int k_off = Hq * Dh;
+    int total_q = M * Hq * half_d;
+    int total_k = M * Hkv * half_d;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total_q) {
+        int j = idx % half_d;
+        int rem = idx / half_d;
+        int h = rem % Hq;
+        int m = rem / Hq;
+        int pos = pos_ids[m];
+        float c = cos_tbl[pos * half_d + j];
+        float s = sin_tbl[pos * half_d + j];
+        size_t base = static_cast<size_t>(m) * stride + h * Dh;
+        float x0 = __half2float(qkv[base + j]);
+        float x1 = __half2float(qkv[base + half_d + j]);
+        qkv[base + j] = __float2half_rn(x0 * c - x1 * s);
+        qkv[base + half_d + j] = __float2half_rn(x1 * c + x0 * s);
+    }
+    if (idx < total_k) {
+        int j = idx % half_d;
+        int rem = idx / half_d;
+        int h = rem % Hkv;
+        int m = rem / Hkv;
+        int pos = pos_ids[m];
+        float c = cos_tbl[pos * half_d + j];
+        float s = sin_tbl[pos * half_d + j];
+        size_t base = static_cast<size_t>(m) * stride + k_off + h * Dh;
+        float x0 = __half2float(qkv[base + j]);
+        float x1 = __half2float(qkv[base + half_d + j]);
+        qkv[base + j] = __float2half_rn(x0 * c - x1 * s);
+        qkv[base + half_d + j] = __float2half_rn(x1 * c + x0 * s);
+    }
+}
+
+extern "C" __global__ void laya_vis_extract_kv_packed_f16(
+    const half* __restrict__ qkv,
+    half* __restrict__ k_out,
+    half* __restrict__ v_out,
+    int P,
+    int Hq,
+    int Hkv,
+    int Dh
+) {
+    int Dkv = Hkv * Dh;
+    int stride = (Hq + 2 * Hkv) * Dh;
+    int k_off = Hq * Dh;
+    int v_off = (Hq + Hkv) * Dh;
+    int total = P * Dkv;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int m = idx / Dkv;
+    int d = idx - m * Dkv;
+    size_t row = static_cast<size_t>(m) * stride;
+    k_out[idx] = qkv[row + k_off + d];
+    v_out[idx] = qkv[row + v_off + d];
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) laya_vis_sdpa_gqa_packed_d64_f16(
+    const half* __restrict__ qkv,
+    half* __restrict__ O,
+    const int* __restrict__ row_offsets,
+    const int* __restrict__ lens,
+    const int* __restrict__ span_s0,
+    const int* __restrict__ span_s1,
+    int B,
+    int Hq,
+    int Hkv,
+    int mode
+) {
+    int b = blockIdx.z;
+    int hq = blockIdx.y;
+    if (b >= B || hq >= Hq) return;
+
+    int L = lens[b];
+    int r_off = row_offsets[b];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qi = blockIdx.x * 4 + wid;
+    int kv_h = hq / (Hq / Hkv);
+    int Dq = Hq * 64;
+    int stride = (Hq + 2 * Hkv) * 64;
+    int k_base_h = Dq + kv_h * 64;
+    int v_base_h = Dq + (Hkv + kv_h) * 64;
+
+    int k_limit = 0;
+    if (qi < L) {
+        if (mode == 2) {
+            int s0 = span_s0[b];
+            int s1 = span_s1[b];
+            k_limit = (qi >= s0 && qi < s1) ? (s1 < L ? s1 : L) : (qi + 1);
+        } else {
+            k_limit = qi + 1;
+        }
+    }
+
+    float q0 = 0.0f, q1 = 0.0f;
+    if (qi < L) {
+        const half* qp = qkv + static_cast<size_t>(r_off + qi) * stride + hq * 64;
+        q0 = __half2float(qp[lane]) * 0.125f;
+        q1 = __half2float(qp[lane + 32]) * 0.125f;
+    }
+
+    __shared__ half sK[32][64];
+    __shared__ half sV[32][64];
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    int block_q_end = (blockIdx.x * 4 + 4 < L) ? (blockIdx.x * 4 + 4) : L;
+    int block_k_end = (mode == 1) ? block_q_end : L;
+
+    for (int k0 = 0; k0 < block_k_end; k0 += 32) {
+        for (int t = threadIdx.x; t < 32 * 64; t += 128) {
+            int tk = t >> 6;
+            int td = t & 63;
+            int gk = k0 + tk;
+            if (gk < L) {
+                size_t row = static_cast<size_t>(r_off + gk) * stride;
+                sK[tk][td] = qkv[row + k_base_h + td];
+                sV[tk][td] = qkv[row + v_base_h + td];
+            } else {
+                sK[tk][td] = __float2half_rn(0.0f);
+                sV[tk][td] = __float2half_rn(0.0f);
+            }
+        }
+        __syncthreads();
+
+        if (qi < L && k0 < k_limit) {
+            int tile_end = k_limit - k0;
+            if (tile_end > 32) tile_end = 32;
+            for (int tk = 0; tk < tile_end; ++tk) {
+                float dot = q0 * __half2float(sK[tk][lane]) + q1 * __half2float(sK[tk][lane + 32]);
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffff, dot, off);
+                }
+                float m_new = fmaxf(m_max, dot);
+                float alpha = expf(m_max - m_new);
+                float p = expf(dot - m_new);
+                l_sum = l_sum * alpha + p;
+                acc0 = acc0 * alpha + p * __half2float(sV[tk][lane]);
+                acc1 = acc1 * alpha + p * __half2float(sV[tk][lane + 32]);
+                m_max = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (qi < L) {
+        float inv = 1.0f / fmaxf(l_sum, 1e-12f);
+        half* op = O + static_cast<size_t>(r_off + qi) * Dq + hq * 64;
+        op[lane] = __float2half_rn(acc0 * inv);
+        op[lane + 32] = __float2half_rn(acc1 * inv);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) laya_vis_sdpa_prefix_gqa_packed_d64_f16(
+    const half* __restrict__ qkv_suf,
+    const half* __restrict__ K_pre,
+    const half* __restrict__ V_pre,
+    half* __restrict__ O_suf,
+    const int* __restrict__ row_offsets,
+    const int* __restrict__ suf_lens,
+    const int* __restrict__ span_s0_suf,
+    const int* __restrict__ span_s1_suf,
+    int P_len,
+    int B,
+    int Hq,
+    int Hkv,
+    int mode
+) {
+    int b = blockIdx.z;
+    int hq = blockIdx.y;
+    if (b >= B || hq >= Hq) return;
+
+    int L = suf_lens[b];
+    int r_off = row_offsets[b];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qi = blockIdx.x * 4 + wid;
+    int kv_h = hq / (Hq / Hkv);
+    int Dq = Hq * 64;
+    int Dkv = Hkv * 64;
+    int stride = (Hq + 2 * Hkv) * 64;
+    int k_base_h = Dq + kv_h * 64;
+    int v_base_h = Dq + (Hkv + kv_h) * 64;
+
+    int k_limit = 0;
+    if (qi < L) {
+        if (mode == 2) {
+            int s0 = span_s0_suf[b];
+            int s1 = span_s1_suf[b];
+            k_limit = (qi >= s0 && qi < s1) ? (s1 < L ? s1 : L) : (qi + 1);
+        } else {
+            k_limit = qi + 1;
+        }
+    }
+
+    float q0 = 0.0f, q1 = 0.0f;
+    if (qi < L) {
+        const half* qp = qkv_suf + static_cast<size_t>(r_off + qi) * stride + hq * 64;
+        q0 = __half2float(qp[lane]) * 0.125f;
+        q1 = __half2float(qp[lane + 32]) * 0.125f;
+    }
+
+    __shared__ half sK[32][64];
+    __shared__ half sV[32][64];
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    // Phase 1: Attend over all P_len shared prefix keys/values
+    for (int p0 = 0; p0 < P_len; p0 += 32) {
+        for (int t = threadIdx.x; t < 32 * 64; t += 128) {
+            int tk = t >> 6;
+            int td = t & 63;
+            int gp = p0 + tk;
+            if (gp < P_len) {
+                size_t off = static_cast<size_t>(gp) * Dkv + kv_h * 64 + td;
+                sK[tk][td] = K_pre[off];
+                sV[tk][td] = V_pre[off];
+            } else {
+                sK[tk][td] = __float2half_rn(0.0f);
+                sV[tk][td] = __float2half_rn(0.0f);
+            }
+        }
+        __syncthreads();
+
+        if (qi < L) {
+            int tile_end = P_len - p0;
+            if (tile_end > 32) tile_end = 32;
+            for (int tk = 0; tk < tile_end; ++tk) {
+                float dot = q0 * __half2float(sK[tk][lane]) + q1 * __half2float(sK[tk][lane + 32]);
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffff, dot, off);
+                }
+                float m_new = fmaxf(m_max, dot);
+                float alpha = expf(m_max - m_new);
+                float p = expf(dot - m_new);
+                l_sum = l_sum * alpha + p;
+                acc0 = acc0 * alpha + p * __half2float(sV[tk][lane]);
+                acc1 = acc1 * alpha + p * __half2float(sV[tk][lane + 32]);
+                m_max = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Phase 2: Attend over suffix keys/values
+    int block_q_end = (blockIdx.x * 4 + 4 < L) ? (blockIdx.x * 4 + 4) : L;
+    int block_k_end = (mode == 1) ? block_q_end : L;
+    for (int k0 = 0; k0 < block_k_end; k0 += 32) {
+        for (int t = threadIdx.x; t < 32 * 64; t += 128) {
+            int tk = t >> 6;
+            int td = t & 63;
+            int gk = k0 + tk;
+            if (gk < L) {
+                size_t row = static_cast<size_t>(r_off + gk) * stride;
+                sK[tk][td] = qkv_suf[row + k_base_h + td];
+                sV[tk][td] = qkv_suf[row + v_base_h + td];
+            } else {
+                sK[tk][td] = __float2half_rn(0.0f);
+                sV[tk][td] = __float2half_rn(0.0f);
+            }
+        }
+        __syncthreads();
+
+        if (qi < L && k0 < k_limit) {
+            int tile_end = k_limit - k0;
+            if (tile_end > 32) tile_end = 32;
+            for (int tk = 0; tk < tile_end; ++tk) {
+                float dot = q0 * __half2float(sK[tk][lane]) + q1 * __half2float(sK[tk][lane + 32]);
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffff, dot, off);
+                }
+                float m_new = fmaxf(m_max, dot);
+                float alpha = expf(m_max - m_new);
+                float p = expf(dot - m_new);
+                l_sum = l_sum * alpha + p;
+                acc0 = acc0 * alpha + p * __half2float(sV[tk][lane]);
+                acc1 = acc1 * alpha + p * __half2float(sV[tk][lane + 32]);
+                m_max = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (qi < L) {
+        float inv = 1.0f / fmaxf(l_sum, 1e-12f);
+        half* op = O_suf + static_cast<size_t>(r_off + qi) * Dq + hq * 64;
+        op[lane] = __float2half_rn(acc0 * inv);
+        op[lane + 32] = __float2half_rn(acc1 * inv);
+    }
+}
+
+extern "C" __global__ void laya_vis_swiglu_packed_f16(
+    const half* __restrict__ gu,
+    half* __restrict__ out,
+    int M,
+    int I
+) {
+    int total = M * I;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int m = idx / I;
+    int i = idx - m * I;
+    size_t base = static_cast<size_t>(m) * (2 * I);
+    float g = __half2float(gu[base + i]);
+    float u = __half2float(gu[base + I + i]);
+    float s = g / (1.0f + expf(-g));
+    out[idx] = __float2half_rn(s * u);
+}
+
+extern "C" __global__ void laya_vis_merge_prefix_suf_f32(
+    const half* __restrict__ h_pre,
+    const half* __restrict__ h_suf,
+    const float* __restrict__ type_emb,
+    const int* __restrict__ full_row_offsets,
+    const int* __restrict__ suf_row_offsets,
+    const int* __restrict__ full_lens,
+    const int* __restrict__ row_qtypes,
+    float* __restrict__ out_f32,
+    int P_len,
+    int B,
+    int D
+) {
+    int b = blockIdx.y;
+    if (b >= B) return;
+    int L = full_lens[b];
+    int total = L * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int t = idx / D;
+    int d = idx - t * D;
+    int f_off = full_row_offsets[b];
+    int s_off = suf_row_offsets[b];
+    int qt = row_qtypes[b];
+    half h_val = (t < P_len)
+        ? h_pre[static_cast<size_t>(t) * D + d]
+        : h_suf[static_cast<size_t>(s_off + (t - P_len)) * D + d];
+    out_f32[static_cast<size_t>(f_off + t) * D + d] = __half2float(h_val) + type_emb[qt * D + d];
+}
