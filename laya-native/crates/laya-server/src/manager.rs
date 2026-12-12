@@ -1071,6 +1071,18 @@ pub fn discover_checkpoints(models_dir: Option<&Path>) -> HashMap<String, PathBu
     map
 }
 
+fn adapter_config_is_vision(cfg_path: &Path) -> bool {
+    let Ok(txt) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+        return false;
+    };
+    val.get("base_model_name_or_path")
+        .and_then(Value::as_str)
+        .is_some_and(crate::vision::is_vision_base_alias)
+}
+
 pub fn discover_loras(loras_dir: Option<&Path>, models_dir: Option<&Path>) -> HashMap<String, PathBuf> {
     let mut out = HashMap::new();
     let candidate = loras_dir
@@ -1089,16 +1101,21 @@ pub fn discover_loras(loras_dir: Option<&Path>, models_dir: Option<&Path>) -> Ha
                 && (p.join("adapter_model.safetensors").is_file()
                     || p.join("lora.safetensors").is_file()
                     || p.join("adapter_config.json").is_file())
+                && !adapter_config_is_vision(&p.join("adapter_config.json"))
                 && let Some(stem) = p.file_name().and_then(|s| s.to_str())
             {
                 out.insert(stem.to_string(), p);
             } else if p.extension().and_then(|s| s.to_str()) == Some("safetensors")
                 && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
             {
-                out.insert(stem.to_string(), p);
+                let sib = root.join(format!("{stem}.adapter_config.json"));
+                if !adapter_config_is_vision(&sib) {
+                    out.insert(stem.to_string(), p);
+                }
             } else if let Some(fname) = p.file_name().and_then(|s| s.to_str())
                 && let Some(stem) = fname.strip_suffix(".adapter_config.json")
                 && !stem.is_empty()
+                && !adapter_config_is_vision(&p)
             {
                 out.entry(stem.to_string()).or_insert(p);
             }

@@ -18,13 +18,14 @@
 mod imp {
     use std::collections::{HashMap, VecDeque};
     use std::ffi::{c_char, c_int, c_void};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use half::f16;
     use laya_core::error::{LayaError, Result};
+    use laya_core::lora::LoraLinearDelta;
     use laya_core::vision::{
-        SparseLanczosTable, VisionBackend, VisionCheckpointConfig, VisionForwardBatch,
-        VisionForwardOutput, VisionWeights, build_lanczos_tables_for_image,
+        SparseLanczosTable, VisionAdapter, VisionBackend, VisionCheckpointConfig,
+        VisionForwardBatch, VisionForwardOutput, VisionWeights, build_lanczos_tables_for_image,
     };
     use laya_core::{QuantFormat, gelu_erf_f32};
 
@@ -35,6 +36,7 @@ mod imp {
     const MAX_CACHED_IMAGES: usize = 32;
     const MAX_CACHED_LANCZOS_SHAPES: usize = 16;
     const MAX_CACHED_B1_GRAPHS: usize = 24;
+    const MAX_CACHED_VISION_LORAS: usize = 16;
 
     struct VisBuf {
         ctx: CUcontext,
@@ -712,6 +714,263 @@ mod imp {
         linear2_b: VisBuf,
     }
 
+    struct GpuVisionLoraLinear {
+        a: VisBuf, // [rank_pad, in_features] FP16
+        b: VisBuf, // [out_features, rank_pad] FP16
+        in_features: usize,
+        out_features: usize,
+        rank_pad: usize,
+        scale: f32,
+    }
+
+    impl GpuVisionLoraLinear {
+        fn upload(
+            api: &CudaDriverApi,
+            ctx: CUcontext,
+            delta: &LoraLinearDelta,
+        ) -> Result<Self> {
+            let r = delta.rank;
+            let in_f = delta.in_features;
+            let out_f = delta.out_features;
+            let rank_pad = r.max(1).div_ceil(8) * 8;
+            let mut a_bits = vec![0u16; rank_pad * in_f];
+            for row in 0..r {
+                let src = &delta.lora_a[row * in_f..(row + 1) * in_f];
+                let dst = &mut a_bits[row * in_f..(row + 1) * in_f];
+                for c in 0..in_f {
+                    dst[c] = f16::from_f32(src[c]).to_bits();
+                }
+            }
+            let mut b_bits = vec![0u16; out_f * rank_pad];
+            for row in 0..out_f {
+                let src = &delta.lora_b[row * r..(row + 1) * r];
+                let dst = &mut b_bits[row * rank_pad..(row + 1) * rank_pad];
+                for c in 0..r {
+                    dst[c] = f16::from_f32(src[c]).to_bits();
+                }
+            }
+            Ok(Self {
+                a: VisBuf::upload_slice(api, ctx, &a_bits)?,
+                b: VisBuf::upload_slice(api, ctx, &b_bits)?,
+                in_features: in_f,
+                out_features: out_f,
+                rank_pad,
+                scale: delta.scale,
+            })
+        }
+
+        /// Adds `scale * (X @ A^T) @ B^T` directly into strided FP16 matrix slice `Y[:, col_off..col_off + out_features]`
+        /// (`Y` has row stride `out_stride` in FP16 elements), using FP32 accumulation for parity.
+        #[allow(clippy::too_many_arguments)]
+        fn apply_strided(
+            &self,
+            api: &CudaDriverApi,
+            cublas: CublasHandle,
+            d_x: CUdeviceptr,
+            d_y: CUdeviceptr,
+            d_tmp: CUdeviceptr,
+            m_rows: usize,
+            col_off: usize,
+            out_stride: usize,
+        ) -> Result<()> {
+            if m_rows == 0 || self.scale == 0.0 {
+                return Ok(());
+            }
+            let one: f32 = 1.0;
+            let zero: f32 = 0.0;
+            let scale: f32 = self.scale;
+            // Step 1: tmp[M, R_pad] = X[M, K] @ A[R_pad, K]^T
+            let st1 = unsafe {
+                (api.cublas_gemm_ex)(
+                    cublas,
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    self.rank_pad as c_int,
+                    m_rows as c_int,
+                    self.in_features as c_int,
+                    &one as *const f32 as *const c_void,
+                    self.a.ptr as *const c_void,
+                    CUDA_R_16F,
+                    self.in_features as c_int,
+                    d_x as *const c_void,
+                    CUDA_R_16F,
+                    self.in_features as c_int,
+                    &zero as *const f32 as *const c_void,
+                    d_tmp as *mut c_void,
+                    CUDA_R_16F,
+                    self.rank_pad as c_int,
+                    CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                )
+            };
+            if st1 != CUBLAS_STATUS_SUCCESS {
+                return Err(LayaError::Backend(format!(
+                    "cublasGemmEx(vision LoRA A, M={m_rows}, R={}, K={}) failed: status {st1}",
+                    self.rank_pad, self.in_features
+                )));
+            }
+            // Step 2: Y[:, col_off..col_off + N] += scale * (tmp[M, R_pad] @ B[N, R_pad]^T)
+            let d_y_slice = d_y + ((col_off * 2) as u64);
+            let st2 = unsafe {
+                (api.cublas_gemm_ex)(
+                    cublas,
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    self.out_features as c_int,
+                    m_rows as c_int,
+                    self.rank_pad as c_int,
+                    &scale as *const f32 as *const c_void,
+                    self.b.ptr as *const c_void,
+                    CUDA_R_16F,
+                    self.rank_pad as c_int,
+                    d_tmp as *const c_void,
+                    CUDA_R_16F,
+                    self.rank_pad as c_int,
+                    &one as *const f32 as *const c_void,
+                    d_y_slice as *mut c_void,
+                    CUDA_R_16F,
+                    out_stride as c_int,
+                    CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                )
+            };
+            if st2 != CUBLAS_STATUS_SUCCESS {
+                return Err(LayaError::Backend(format!(
+                    "cublasGemmEx(vision LoRA B, M={m_rows}, N={}, R={}) failed: status {st2}",
+                    self.out_features, self.rank_pad
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct GpuSiglipLoraLayer {
+        q_proj: Option<GpuVisionLoraLinear>,
+        k_proj: Option<GpuVisionLoraLinear>,
+        v_proj: Option<GpuVisionLoraLinear>,
+        out_proj: Option<GpuVisionLoraLinear>,
+        fc1: Option<GpuVisionLoraLinear>,
+        fc2: Option<GpuVisionLoraLinear>,
+    }
+
+    #[derive(Default)]
+    struct GpuLlamaLoraLayer {
+        q_proj: Option<GpuVisionLoraLinear>,
+        k_proj: Option<GpuVisionLoraLinear>,
+        v_proj: Option<GpuVisionLoraLinear>,
+        o_proj: Option<GpuVisionLoraLinear>,
+        gate_proj: Option<GpuVisionLoraLinear>,
+        up_proj: Option<GpuVisionLoraLinear>,
+        down_proj: Option<GpuVisionLoraLinear>,
+    }
+
+    struct GpuVisionLora {
+        vision_layers: Vec<GpuSiglipLoraLayer>,
+        connector: Option<GpuVisionLoraLinear>,
+        text_layers: Vec<GpuLlamaLoraLayer>,
+        has_vision_tower_deltas: bool,
+        max_rank_pad: usize,
+        cache_tag: u64,
+    }
+
+    impl GpuVisionLora {
+        fn upload(
+            api: &CudaDriverApi,
+            ctx: CUcontext,
+            cfg: &VisionCheckpointConfig,
+            ad: &VisionAdapter,
+        ) -> Result<Self> {
+            let dv = cfg.vision.hidden_size;
+            let iv = cfg.vision.intermediate_size;
+            let conn_in = cfg.scale_factor * cfg.scale_factor * dv;
+            let dt = cfg.text.hidden_size;
+            let kv_d = cfg.text.num_key_value_heads * cfg.text.head_dim;
+            let it = cfg.text.intermediate_size;
+
+            let mut max_rank_pad = 0usize;
+            let mut up = |opt: &Option<LoraLinearDelta>, exp_out: usize, exp_in: usize, tag: &str| -> Result<Option<GpuVisionLoraLinear>> {
+                let Some(d) = opt.as_ref() else {
+                    return Ok(None);
+                };
+                if d.out_features != exp_out || d.in_features != exp_in {
+                    return Err(LayaError::Adapter(format!(
+                        "vision LoRA '{}' shape mismatch on {tag}: got {}x{}, expected {}x{}",
+                        ad.name, d.out_features, d.in_features, exp_out, exp_in
+                    )));
+                }
+                let g = GpuVisionLoraLinear::upload(api, ctx, d)?;
+                if g.rank_pad > max_rank_pad {
+                    max_rank_pad = g.rank_pad;
+                }
+                Ok(Some(g))
+            };
+
+            let mut vision_layers = Vec::with_capacity(ad.vision_layers.len());
+            for (i, ly) in ad.vision_layers.iter().enumerate() {
+                if i >= cfg.vision.num_hidden_layers {
+                    return Err(LayaError::Adapter(format!(
+                        "vision LoRA '{}' references vision layer {i} >= {}",
+                        ad.name, cfg.vision.num_hidden_layers
+                    )));
+                }
+                vision_layers.push(GpuSiglipLoraLayer {
+                    q_proj: up(&ly.q_proj, dv, dv, "vision.q_proj")?,
+                    k_proj: up(&ly.k_proj, dv, dv, "vision.k_proj")?,
+                    v_proj: up(&ly.v_proj, dv, dv, "vision.v_proj")?,
+                    out_proj: up(&ly.out_proj, dv, dv, "vision.out_proj")?,
+                    fc1: up(&ly.fc1, iv, dv, "vision.fc1")?,
+                    fc2: up(&ly.fc2, dv, iv, "vision.fc2")?,
+                });
+            }
+            let connector = up(&ad.connector, dt, conn_in, "connector.proj")?;
+
+            let mut text_layers = Vec::with_capacity(ad.text_layers.len());
+            for (i, ly) in ad.text_layers.iter().enumerate() {
+                if i >= cfg.text.num_hidden_layers {
+                    return Err(LayaError::Adapter(format!(
+                        "vision LoRA '{}' references text layer {i} >= {}",
+                        ad.name, cfg.text.num_hidden_layers
+                    )));
+                }
+                text_layers.push(GpuLlamaLoraLayer {
+                    q_proj: up(&ly.q_proj, dt, dt, "text.q_proj")?,
+                    k_proj: up(&ly.k_proj, kv_d, dt, "text.k_proj")?,
+                    v_proj: up(&ly.v_proj, kv_d, dt, "text.v_proj")?,
+                    o_proj: up(&ly.o_proj, dt, dt, "text.o_proj")?,
+                    gate_proj: up(&ly.gate_proj, it, dt, "text.gate_proj")?,
+                    up_proj: up(&ly.up_proj, it, dt, "text.up_proj")?,
+                    down_proj: up(&ly.down_proj, dt, it, "text.down_proj")?,
+                });
+            }
+
+            let has_vision_tower_deltas = ad.has_vision_tower_deltas();
+            let cache_tag = if has_vision_tower_deltas {
+                let mut h = 0xcbf29ce484222325u64;
+                for &b in ad.name.as_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                for &b in &ad.version.to_le_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                h.max(1)
+            } else {
+                0
+            };
+
+            Ok(Self {
+                vision_layers,
+                connector,
+                text_layers,
+                has_vision_tower_deltas,
+                max_rank_pad,
+                cache_tag,
+            })
+        }
+    }
+
     struct VisionScratch {
         // GPU Lanczos buffers + shape cache
         v_rgb_u8: VisBuf,
@@ -729,11 +988,16 @@ mod imp {
         v_img_feats: VisBuf,
         v_lens: VisBuf,
         vision_graphs: HashMap<usize, CapturedGraph>,
-        // GPU Image Feature LRU Cache (keyed by 64-bit RGB content hash)
-        img_cache: HashMap<u64, VisBuf>,
-        img_cache_lru: VecDeque<u64>,
+        // GPU Image Feature LRU Cache (keyed by (64-bit RGB content hash, vision_adapter_tag))
+        // Note: tag == 0 for base & SmolLM2-only LoRAs so image features stay 100% shared!
+        img_cache: HashMap<(u64, u64), VisBuf>,
+        img_cache_lru: VecDeque<(u64, u64)>,
         // Contiguous assembled image features for the current request (`[n_images, img_seq_len, dt]`)
         t_img_feats_slot: VisBuf,
+        // Vision LoRA device cache + rank scratch buffer (never touches CUDA Graph buffers)
+        loras: HashMap<(String, u64), Arc<GpuVisionLora>>,
+        lora_lru: VecDeque<(String, u64)>,
+        d_lora_tmp: VisBuf,
         // Text + Prefix KV-Cache + Decision Head workspace
         t_tok_or_img: VisBuf,
         t_pos_ids: VisBuf,
@@ -829,6 +1093,9 @@ mod imp {
                 img_cache: HashMap::new(),
                 img_cache_lru: VecDeque::new(),
                 t_img_feats_slot: a(4 * img_seq_len * dt * 2)?,
+                loras: HashMap::new(),
+                lora_lru: VecDeque::new(),
+                d_lora_tmp: a(init_m * 32 * 2)?,
                 t_tok_or_img: a(init_m * 4)?,
                 t_pos_ids: a(init_m * 4)?,
                 t_tok_qtype: a(init_m * 4)?,
@@ -1332,13 +1599,14 @@ mod imp {
 
         /// Enqueue SigLIP-B/16 (12L) + Post-LN + 4× Pixel-Shuffle + Connector for `n_img` images
         /// already unpacked in `sc.v_patches` -> writes `[n_img * img_seq_len, dt]` into `sc.v_img_feats`.
-        /// 100% CUDA Graph capture-safe!
+        /// 100% CUDA Graph capture-safe when `lora.is_none()`!
         fn enqueue_vision_tower(
             &self,
             api: &CudaDriverApi,
             inner: &CudaVisionInner,
             sc: &VisionScratch,
             n_img: usize,
+            lora: Option<&GpuVisionLora>,
         ) -> Result<()> {
             let dv = self.cfg.vision.hidden_size;
             let hv = self.cfg.vision.num_attention_heads;
@@ -1398,7 +1666,8 @@ mod imp {
             }
 
             // 12 SigLIP encoder layers (WMMA Tensor Core FlashAttention v2!)
-            for ly in &inner.vision_layers {
+            for (ly_idx, ly) in inner.vision_layers.iter().enumerate() {
+                let v_lora = lora.and_then(|l| l.vision_layers.get(ly_idx));
                 unsafe {
                     let mut px = sc.v_x.ptr;
                     let mut pw = ly.ln1_w.ptr;
@@ -1431,6 +1700,17 @@ mod imp {
                     sc.v_xn.ptr, sc.v_qkv.ptr, total_p, 3 * dv, dv,
                     self.fp16_accum, sc.w_deq.ptr, sc.w8_ws.ptr, sc.w8_ws.bytes,
                 )?;
+                if let Some(vl) = v_lora {
+                    if let Some(d) = vl.q_proj.as_ref() {
+                        d.apply_strided(api, self.cublas, sc.v_xn.ptr, sc.v_qkv.ptr, sc.d_lora_tmp.ptr, total_p, 0, 3 * dv)?;
+                    }
+                    if let Some(d) = vl.k_proj.as_ref() {
+                        d.apply_strided(api, self.cublas, sc.v_xn.ptr, sc.v_qkv.ptr, sc.d_lora_tmp.ptr, total_p, dv, 3 * dv)?;
+                    }
+                    if let Some(d) = vl.v_proj.as_ref() {
+                        d.apply_strided(api, self.cublas, sc.v_xn.ptr, sc.v_qkv.ptr, sc.d_lora_tmp.ptr, total_p, 2 * dv, 3 * dv)?;
+                    }
+                }
                 unsafe {
                     let mut px = sc.v_qkv.ptr;
                     let mut pb = ly.qkv_b.ptr;
@@ -1482,6 +1762,9 @@ mod imp {
                     sc.v_o.ptr, sc.v_xn.ptr, total_p, dv, dv,
                     self.fp16_accum, sc.w_deq.ptr, sc.w8_ws.ptr, sc.w8_ws.bytes,
                 )?;
+                if let Some(d) = v_lora.and_then(|vl| vl.out_proj.as_ref()) {
+                    d.apply_strided(api, self.cublas, sc.v_o.ptr, sc.v_xn.ptr, sc.d_lora_tmp.ptr, total_p, 0, dv)?;
+                }
                 unsafe {
                     let mut px = sc.v_x.ptr;
                     let mut pd = sc.v_xn.ptr;
@@ -1537,6 +1820,9 @@ mod imp {
                     sc.v_xn.ptr, sc.v_fc1.ptr, total_p, iv, dv,
                     self.fp16_accum, sc.w_deq.ptr, sc.w8_ws.ptr, sc.w8_ws.bytes,
                 )?;
+                if let Some(d) = v_lora.and_then(|vl| vl.fc1.as_ref()) {
+                    d.apply_strided(api, self.cublas, sc.v_xn.ptr, sc.v_fc1.ptr, sc.d_lora_tmp.ptr, total_p, 0, iv)?;
+                }
                 unsafe {
                     let mut px = sc.v_fc1.ptr;
                     let mut pb = ly.fc1_b.ptr;
@@ -1563,6 +1849,9 @@ mod imp {
                     sc.v_fc1.ptr, sc.v_xn.ptr, total_p, dv, iv,
                     self.fp16_accum, sc.w_deq.ptr, sc.w8_ws.ptr, sc.w8_ws.bytes,
                 )?;
+                if let Some(d) = v_lora.and_then(|vl| vl.fc2.as_ref()) {
+                    d.apply_strided(api, self.cublas, sc.v_fc1.ptr, sc.v_xn.ptr, sc.d_lora_tmp.ptr, total_p, 0, dv)?;
+                }
                 unsafe {
                     let mut px = sc.v_x.ptr;
                     let mut pd = sc.v_xn.ptr;
@@ -1644,6 +1933,18 @@ mod imp {
                 sc.v_shuf.ptr, sc.v_img_feats.ptr, n_img * img_seq_len, dt, conn_in,
                 false, sc.w_deq.ptr, sc.w8_ws.ptr, sc.w8_ws.bytes,
             )?;
+            if let Some(d) = lora.and_then(|l| l.connector.as_ref()) {
+                d.apply_strided(
+                    api,
+                    self.cublas,
+                    sc.v_shuf.ptr,
+                    sc.v_img_feats.ptr,
+                    sc.d_lora_tmp.ptr,
+                    n_img * img_seq_len,
+                    0,
+                    dt,
+                )?;
+            }
 
             Ok(())
         }
@@ -1735,6 +2036,7 @@ mod imp {
             sdpa_mode: i32,
             save_prefix_kv: bool,
             use_prefix_len: usize,
+            lora: Option<&GpuVisionLora>,
         ) -> Result<()> {
             let dt = self.cfg.text.hidden_size;
             let hq = self.cfg.text.num_attention_heads;
@@ -1752,6 +2054,7 @@ mod imp {
             let kv_extract_n = (m_tokens * kv_d) as u32;
 
             for (ly_idx, ly) in inner.text_layers.iter().enumerate() {
+                let t_lora = lora.and_then(|l| l.text_layers.get(ly_idx));
                 // Input RMSNorm
                 unsafe {
                     let mut px = sc.t_h.ptr;
@@ -1778,12 +2081,23 @@ mod imp {
                     )?;
                 }
 
-                // Fused QKV GEMM
+                // Fused QKV GEMM + optional strided Vision LoRA deltas
                 ly.qkv_w.gemm(
                     api, &self.kernels, self.stream, self.cublas,
                     sc.t_xn.ptr, sc.t_qkv.ptr, m_tokens, qkv_dim, dt,
                     self.fp16_accum, sc.w_deq.ptr, sc.w8_ws.ptr, sc.w8_ws.bytes,
                 )?;
+                if let Some(tl) = t_lora {
+                    if let Some(d) = tl.q_proj.as_ref() {
+                        d.apply_strided(api, self.cublas, sc.t_xn.ptr, sc.t_qkv.ptr, sc.d_lora_tmp.ptr, m_tokens, 0, qkv_dim)?;
+                    }
+                    if let Some(d) = tl.k_proj.as_ref() {
+                        d.apply_strided(api, self.cublas, sc.t_xn.ptr, sc.t_qkv.ptr, sc.d_lora_tmp.ptr, m_tokens, dt, qkv_dim)?;
+                    }
+                    if let Some(d) = tl.v_proj.as_ref() {
+                        d.apply_strided(api, self.cublas, sc.t_xn.ptr, sc.t_qkv.ptr, sc.d_lora_tmp.ptr, m_tokens, dt + kv_d, qkv_dim)?;
+                    }
+                }
 
                 // Packed GQA RoPE + optional KV extraction + SDPA
                 unsafe {
@@ -1896,12 +2210,15 @@ mod imp {
                     }
                 }
 
-                // O proj + residual
+                // O proj + optional LoRA + residual
                 ly.o_w.gemm(
                     api, &self.kernels, self.stream, self.cublas,
                     sc.t_o.ptr, sc.t_xn.ptr, m_tokens, dt, dt,
                     self.fp16_accum, sc.w_deq.ptr, sc.w8_ws.ptr, sc.w8_ws.bytes,
                 )?;
+                if let Some(d) = t_lora.and_then(|tl| tl.o_proj.as_ref()) {
+                    d.apply_strided(api, self.cublas, sc.t_o.ptr, sc.t_xn.ptr, sc.d_lora_tmp.ptr, m_tokens, 0, dt)?;
+                }
                 unsafe {
                     let mut px = sc.t_h.ptr;
                     let mut pd = sc.t_xn.ptr;
@@ -1956,6 +2273,14 @@ mod imp {
                     sc.t_xn.ptr, sc.t_gu.ptr, m_tokens, 2 * it, dt,
                     self.fp16_accum, sc.w_deq.ptr, sc.w8_ws.ptr, sc.w8_ws.bytes,
                 )?;
+                if let Some(tl) = t_lora {
+                    if let Some(d) = tl.gate_proj.as_ref() {
+                        d.apply_strided(api, self.cublas, sc.t_xn.ptr, sc.t_gu.ptr, sc.d_lora_tmp.ptr, m_tokens, 0, 2 * it)?;
+                    }
+                    if let Some(d) = tl.up_proj.as_ref() {
+                        d.apply_strided(api, self.cublas, sc.t_xn.ptr, sc.t_gu.ptr, sc.d_lora_tmp.ptr, m_tokens, it, 2 * it)?;
+                    }
+                }
                 unsafe {
                     let mut pgu = sc.t_gu.ptr;
                     let mut pout = sc.t_act.ptr;
@@ -1982,6 +2307,9 @@ mod imp {
                     sc.t_act.ptr, sc.t_xn.ptr, m_tokens, dt, it,
                     self.fp16_accum, sc.w_deq.ptr, sc.w8_ws.ptr, sc.w8_ws.bytes,
                 )?;
+                if let Some(d) = t_lora.and_then(|tl| tl.down_proj.as_ref()) {
+                    d.apply_strided(api, self.cublas, sc.t_act.ptr, sc.t_xn.ptr, sc.d_lora_tmp.ptr, m_tokens, 0, dt)?;
+                }
                 unsafe {
                     let mut px = sc.t_h.ptr;
                     let mut pd = sc.t_xn.ptr;
@@ -2215,7 +2543,8 @@ mod imp {
             Ok(())
         }
 
-        /// Enqueue full standard Text + Decision Head (used for B==1 graph capture and fallback).
+        /// Enqueue full standard Text + Decision Head (used for B==1 graph capture, LoRA eager, and fallback).
+        #[allow(clippy::too_many_arguments)]
         fn enqueue_text_and_head_standard(
             &self,
             api: &CudaDriverApi,
@@ -2226,6 +2555,7 @@ mod imp {
             max_seq_l: usize,
             has_img: bool,
             sdpa_mode: i32,
+            lora: Option<&GpuVisionLora>,
         ) -> Result<()> {
             let dt = self.cfg.text.hidden_size;
             let t_eps = self.cfg.text.rms_norm_eps as f32;
@@ -2233,7 +2563,7 @@ mod imp {
 
             self.enqueue_emb_splice(api, inner, sc, total_m, has_img)?;
             self.enqueue_smollm2_layers(
-                api, inner, sc, total_m, bsz, max_seq_l, sdpa_mode, false, 0,
+                api, inner, sc, total_m, bsz, max_seq_l, sdpa_mode, false, 0, lora,
             )?;
 
             // Final SmolLM2 RMSNorm -> promote FP16 -> FP32 + type_emb
@@ -2398,6 +2728,31 @@ mod imp {
             let t_eps = self.cfg.text.rms_norm_eps as f32;
             let vocab = self.cfg.text.vocab_size;
 
+            // 0. Resolve optional Vision LoRA on GPU (calibration-only adapters stay on base CUDA Graph path!)
+            let gpu_lora: Option<Arc<GpuVisionLora>> =
+                if let Some(ad) = batch.adapter.as_ref().filter(|a| !a.is_calibration_only()) {
+                    let key = (ad.name.clone(), ad.version);
+                    if let Some(cached) = sc.loras.get(&key) {
+                        Some(Arc::clone(cached))
+                    } else {
+                        if sc.loras.len() >= MAX_CACHED_VISION_LORAS
+                            && let Some(old_k) = sc.lora_lru.pop_front()
+                        {
+                            sc.loras.remove(&old_k);
+                        }
+                        let uploaded = Arc::new(GpuVisionLora::upload(api, self.ctx, &self.cfg, ad)?);
+                        sc.loras.insert(key.clone(), Arc::clone(&uploaded));
+                        sc.lora_lru.push_back(key);
+                        Some(uploaded)
+                    }
+                } else {
+                    None
+                };
+            let vis_lora_ref = gpu_lora
+                .as_deref()
+                .filter(|l| l.has_vision_tower_deltas);
+            let img_cache_tag = gpu_lora.as_deref().map_or(0u64, |l| l.cache_tag);
+
             // 1. Resolve shared image features via GPU LRU Cache + GPU Lanczos-3 + Vision CUDA Graph
             let n_img = batch.n_images;
             if n_img > 0 {
@@ -2407,7 +2762,8 @@ mod imp {
                 // Identify which images missed the GPU feature cache
                 let mut miss_indices: Vec<usize> = Vec::new();
                 for im in 0..n_img {
-                    let hit = has_hashes && sc.img_cache.contains_key(&batch.image_hashes[im]);
+                    let hit = has_hashes
+                        && sc.img_cache.contains_key(&(batch.image_hashes[im], img_cache_tag));
                     if !hit {
                         miss_indices.push(im);
                     }
@@ -2416,6 +2772,10 @@ mod imp {
                 if !miss_indices.is_empty() {
                     let n_miss = miss_indices.len();
                     sc.ensure_vision_cap(api, &self.cfg, n_miss)?;
+                    if let Some(vl) = vis_lora_ref {
+                        sc.d_lora_tmp
+                            .ensure_cap(api, (n_miss * np).max(1) * vl.max_rank_pad * 2)?;
+                    }
 
                     let use_raw = batch.raw_images.len() == n_img;
                     if use_raw {
@@ -2561,8 +2921,10 @@ mod imp {
                         }
                     }
 
-                    // Run Vision Tower + Connector via Captured CUDA Graph (for n_miss <= 4)!
-                    if n_miss <= 4 {
+                    // Run Vision Tower + Connector via Captured CUDA Graph (for base & SmolLM2-only LoRAs, n_miss <= 4)!
+                    if vis_lora_ref.is_some() {
+                        self.enqueue_vision_tower(api, inner, &sc, n_miss, vis_lora_ref)?;
+                    } else if n_miss <= 4 {
                         if let Some(g) = sc.vision_graphs.get(&n_miss) {
                             unsafe {
                                 let rc = (api.cu_graph_launch)(g.exec, self.stream);
@@ -2575,21 +2937,21 @@ mod imp {
                             }
                         } else {
                             // 1st call for n_miss: execute eagerly (warms cuBLAS + produces real output), then capture!
-                            self.enqueue_vision_tower(api, inner, &sc, n_miss)?;
+                            self.enqueue_vision_tower(api, inner, &sc, n_miss, None)?;
                             let cg = self.capture_graph(api, || {
-                                self.enqueue_vision_tower(api, inner, &sc, n_miss)
+                                self.enqueue_vision_tower(api, inner, &sc, n_miss, None)
                             })?;
                             sc.vision_graphs.insert(n_miss, cg);
                         }
                     } else {
-                        self.enqueue_vision_tower(api, inner, &sc, n_miss)?;
+                        self.enqueue_vision_tower(api, inner, &sc, n_miss, None)?;
                     }
 
                     // Store newly encoded image features into GPU LRU cache
                     if has_hashes {
                         for (miss_pos, &orig_im) in miss_indices.iter().enumerate() {
-                            let hash = batch.image_hashes[orig_im];
-                            if sc.img_cache.contains_key(&hash) {
+                            let ckey = (batch.image_hashes[orig_im], img_cache_tag);
+                            if sc.img_cache.contains_key(&ckey) {
                                 continue;
                             }
                             if sc.img_cache.len() >= MAX_CACHED_IMAGES
@@ -2614,8 +2976,8 @@ mod imp {
                                     )));
                                 }
                             }
-                            sc.img_cache.insert(hash, dst_buf);
-                            sc.img_cache_lru.push_back(hash);
+                            sc.img_cache.insert(ckey, dst_buf);
+                            sc.img_cache_lru.push_back(ckey);
                         }
                     }
                 }
@@ -2627,8 +2989,8 @@ mod imp {
                 }
                 if has_hashes {
                     for im in 0..n_img {
-                        let hash = batch.image_hashes[im];
-                        let src_ptr = sc.img_cache.get(&hash).unwrap().ptr;
+                        let ckey = (batch.image_hashes[im], img_cache_tag);
+                        let src_ptr = sc.img_cache.get(&ckey).unwrap().ptr;
                         let dst_ptr =
                             sc.t_img_feats_slot.ptr + ((im * feat_bytes_per_img) as u64);
                         unsafe {
@@ -2721,10 +3083,14 @@ mod imp {
 
             if bsz == 1 {
                 // =========================================================================
-                // FAST PATH A: `B == 1` Bucketed Static CUDA Graph (1 cuGraphLaunch!)
+                // FAST PATH A: `B == 1` Bucketed Static CUDA Graph (base) or Eager LoRA
                 // =========================================================================
                 let l_actual = batch.lens[0];
-                let l_bucket = bucket_b1_len(l_actual);
+                let l_bucket = if gpu_lora.is_some() {
+                    l_actual
+                } else {
+                    bucket_b1_len(l_actual)
+                };
                 sc.ensure_text_cap(
                     api,
                     &self.cfg,
@@ -2733,6 +3099,10 @@ mod imp {
                     1,
                     max_img_slots,
                 )?;
+                if let Some(gl) = gpu_lora.as_deref() {
+                    sc.d_lora_tmp
+                        .ensure_cap(api, l_bucket.max(1) * gl.max_rank_pad * 2)?;
+                }
 
                 let mut tok_or_img = vec![0i32; l_bucket];
                 let mut pos_ids = vec![0i32; l_bucket];
@@ -2776,34 +3146,48 @@ mod imp {
                     }
                 }
 
-                let gkey = (l_bucket, has_img);
-                if let Some(g) = sc.b1_graphs.get(&gkey) {
-                    unsafe {
-                        let rc = (api.cu_graph_launch)(g.exec, self.stream);
-                        if rc != CUDA_SUCCESS {
-                            return Err(LayaError::Backend(format!(
-                                "cuGraphLaunch(b1) failed: {}",
-                                api.error_string(rc)
-                            )));
-                        }
-                    }
-                } else {
-                    // 1st call for this l_bucket: run eagerly (produces real output), then capture!
+                if gpu_lora.is_some() {
                     self.enqueue_text_and_head_standard(
-                        api, inner, &sc, l_bucket, 1, l_bucket, has_img, sdpa_mode,
+                        api,
+                        inner,
+                        &sc,
+                        l_actual,
+                        1,
+                        l_actual,
+                        has_img,
+                        sdpa_mode,
+                        gpu_lora.as_deref(),
                     )?;
-                    if sc.b1_graphs.len() >= MAX_CACHED_B1_GRAPHS
-                        && let Some(old_k) = sc.b1_graph_lru.pop_front()
-                    {
-                        sc.b1_graphs.remove(&old_k);
-                    }
-                    let cg = self.capture_graph(api, || {
+                } else {
+                    let gkey = (l_bucket, has_img);
+                    if let Some(g) = sc.b1_graphs.get(&gkey) {
+                        unsafe {
+                            let rc = (api.cu_graph_launch)(g.exec, self.stream);
+                            if rc != CUDA_SUCCESS {
+                                return Err(LayaError::Backend(format!(
+                                    "cuGraphLaunch(b1) failed: {}",
+                                    api.error_string(rc)
+                                )));
+                            }
+                        }
+                    } else {
+                        // 1st call for this l_bucket: run eagerly (produces real output), then capture!
                         self.enqueue_text_and_head_standard(
-                            api, inner, &sc, l_bucket, 1, l_bucket, has_img, sdpa_mode,
-                        )
-                    })?;
-                    sc.b1_graphs.insert(gkey, cg);
-                    sc.b1_graph_lru.push_back(gkey);
+                            api, inner, &sc, l_bucket, 1, l_bucket, has_img, sdpa_mode, None,
+                        )?;
+                        if sc.b1_graphs.len() >= MAX_CACHED_B1_GRAPHS
+                            && let Some(old_k) = sc.b1_graph_lru.pop_front()
+                        {
+                            sc.b1_graphs.remove(&old_k);
+                        }
+                        let cg = self.capture_graph(api, || {
+                            self.enqueue_text_and_head_standard(
+                                api, inner, &sc, l_bucket, 1, l_bucket, has_img, sdpa_mode, None,
+                            )
+                        })?;
+                        sc.b1_graphs.insert(gkey, cg);
+                        sc.b1_graph_lru.push_back(gkey);
+                    }
                 }
             } else if common_prefix >= 32 {
                 // =========================================================================
@@ -2831,6 +3215,10 @@ mod imp {
                     bsz,
                     max_img_slots,
                 )?;
+                if let Some(gl) = gpu_lora.as_deref() {
+                    sc.d_lora_tmp
+                        .ensure_cap(api, total_suf.max(p_len).max(1) * gl.max_rank_pad * 2)?;
+                }
                 sc.p_h_norm.ensure_cap(api, p_len * dt * 2)?;
                 for ly_i in 0..inner.text_layers.len() {
                     sc.p_k_cache[ly_i].ensure_cap(api, p_len * kv_d * 2)?;
@@ -2872,7 +3260,18 @@ mod imp {
                     }
                 }
                 self.enqueue_emb_splice(api, inner, &sc, p_len, has_img)?;
-                self.enqueue_smollm2_layers(api, inner, &sc, p_len, 1, p_len, 1, true, 0)?;
+                self.enqueue_smollm2_layers(
+                    api,
+                    inner,
+                    &sc,
+                    p_len,
+                    1,
+                    p_len,
+                    1,
+                    true,
+                    0,
+                    gpu_lora.as_deref(),
+                )?;
 
                 // Final RMSNorm on prefix -> `sc.p_h_norm`
                 unsafe {
@@ -2957,7 +3356,16 @@ mod imp {
 
                 self.enqueue_emb_splice(api, inner, &sc, total_suf, has_img)?;
                 self.enqueue_smollm2_layers(
-                    api, inner, &sc, total_suf, bsz, max_suf_l, sdpa_mode, false, p_len,
+                    api,
+                    inner,
+                    &sc,
+                    total_suf,
+                    bsz,
+                    max_suf_l,
+                    sdpa_mode,
+                    false,
+                    p_len,
+                    gpu_lora.as_deref(),
                 )?;
 
                 // Final RMSNorm on suffixes -> merge prefix + suffix + type_emb straight into `sc.h_f32`
@@ -3043,6 +3451,10 @@ mod imp {
                     bsz,
                     max_img_slots,
                 )?;
+                if let Some(gl) = gpu_lora.as_deref() {
+                    sc.d_lora_tmp
+                        .ensure_cap(api, total_m.max(1) * gl.max_rank_pad * 2)?;
+                }
 
                 let mut tok_or_img = Vec::with_capacity(total_m);
                 let mut pos_ids = Vec::with_capacity(total_m);
@@ -3093,7 +3505,15 @@ mod imp {
                 }
 
                 self.enqueue_text_and_head_standard(
-                    api, inner, &sc, total_m, bsz, max_seq_l, has_img, sdpa_mode,
+                    api,
+                    inner,
+                    &sc,
+                    total_m,
+                    bsz,
+                    max_seq_l,
+                    has_img,
+                    sdpa_mode,
+                    gpu_lora.as_deref(),
                 )?;
             }
 

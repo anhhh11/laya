@@ -3,11 +3,15 @@
 //! (`scripts/laya_train_worker.py` subprocess + built-in zero-Python Rust calibration engine).
 
 use crate::manager::ModelManager;
+use crate::vision::{
+    NativeVisionManager, is_vision_base_alias, resolve_training_image_refs,
+};
 use indexmap::IndexMap;
+use laya_core::vision::{VisionModelRunner, extract_vision_refs};
 use laya_core::{
-    ForwardBatch, LayaError, MinConfidenceSpec, PythonJson, Question, QuestionSet, QuestionType,
-    Result, SequenceBuilder, clamp_temperature, collate_sequences, normalise_builtin_model, round4,
-    temp_bucket, tempered_probabilities, write_safetensors_bytes,
+    ForwardBatch, LayaError, MinConfidenceSpec, PredictOptions, PythonJson, Question, QuestionSet,
+    QuestionType, Result, SequenceBuilder, clamp_temperature, collate_sequences,
+    normalise_builtin_model, round4, temp_bucket, tempered_probabilities, write_safetensors_bytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -431,12 +435,18 @@ pub fn validate_csv_dataset(
         }],
     })?;
 
-    let Some(state_col) = headers
+    let state_col_opt = headers
         .iter()
         .position(|h| h == "state")
-        .or_else(|| headers.iter().position(|h| h.eq_ignore_ascii_case("state")))
-    else {
-        let msg = format!("CSV header must include a 'state' column (found: {headers:?}).");
+        .or_else(|| headers.iter().position(|h| h.eq_ignore_ascii_case("state")));
+    let image_col_opt = headers
+        .iter()
+        .position(|h| h == "image")
+        .or_else(|| headers.iter().position(|h| h.eq_ignore_ascii_case("image")));
+    if state_col_opt.is_none() && image_col_opt.is_none() {
+        let msg = format!(
+            "CSV header must include a 'state' or 'image' column (found: {headers:?})."
+        );
         return Err(DatasetValidationFailure {
             detail: msg.clone(),
             errors: vec![RowValidationError {
@@ -449,7 +459,7 @@ pub fn validate_csv_dataset(
                 allowed: None,
             }],
         });
-    };
+    }
 
     let mut q_cols: Vec<(String, &Question, usize)> = Vec::with_capacity(qset.items.len());
     let mut header_errors = Vec::new();
@@ -496,20 +506,58 @@ pub fn validate_csv_dataset(
 
     for (idx, (line_no, fields)) in records.iter().enumerate() {
         let row_num = idx + 1;
-        let st_cell = fields.get(state_col).map(String::as_str).unwrap_or("");
-        let state_val = match parse_csv_state_cell(st_cell) {
-            Ok(v) => v,
-            Err(msg) => {
+        let img_cell = image_col_opt
+            .and_then(|c| fields.get(c))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let st_cell = state_col_opt
+            .and_then(|c| fields.get(c))
+            .map(String::as_str)
+            .unwrap_or("");
+        let state_val = match (state_col_opt, img_cell) {
+            (Some(_), None) => match parse_csv_state_cell(st_cell) {
+                Ok(v) => v,
+                Err(msg) => {
+                    errors.push(RowValidationError {
+                        row: row_num,
+                        line: *line_no,
+                        question: None,
+                        value: Some(st_cell.to_string()),
+                        message: format!("Row {row_num} (line {line_no}): {msg}"),
+                        suggestion: None,
+                        allowed: None,
+                    });
+                    Value::Null
+                }
+            },
+            (None, Some(img)) => json!({ "image": img }),
+            (None, None) => {
                 errors.push(RowValidationError {
                     row: row_num,
                     line: *line_no,
                     question: None,
-                    value: Some(st_cell.to_string()),
-                    message: format!("Row {row_num} (line {line_no}): {msg}"),
+                    value: None,
+                    message: format!("Row {row_num} (line {line_no}): 'image' cell is empty."),
                     suggestion: None,
                     allowed: None,
                 });
                 Value::Null
+            }
+            (Some(_), Some(img)) => {
+                if st_cell.trim().is_empty() {
+                    json!({ "image": img })
+                } else {
+                    match parse_csv_state_cell(st_cell) {
+                        Ok(Value::Object(mut m)) => {
+                            m.entry("image".to_string())
+                                .or_insert_with(|| Value::String(img.to_string()));
+                            Value::Object(m)
+                        }
+                        Ok(Value::String(txt)) => json!({ "image": img, "text": txt }),
+                        Ok(other) => json!({ "image": img, "state": other }),
+                        Err(_) => json!({ "image": img }),
+                    }
+                }
             }
         };
 
@@ -630,7 +678,39 @@ pub fn validate_jsonl_dataset(
 
     for (idx, (line_no, obj)) in parsed_lines.iter().enumerate() {
         let row_num = idx + 1;
-        let st_raw = obj.get("state").unwrap_or(&Value::Null);
+        let top_img = obj.get("image").filter(|v| !v.is_null());
+        let top_imgs = obj
+            .get("images")
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+        let merged_state_owned: Option<Value> = if top_img.is_some() || top_imgs.is_some() {
+            let mut m = match obj.get("state") {
+                Some(Value::Object(existing)) => existing.clone(),
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    let mut tmp = Map::new();
+                    tmp.insert("text".into(), Value::String(s.clone()));
+                    tmp
+                }
+                Some(v) if !v.is_null() => {
+                    let mut tmp = Map::new();
+                    tmp.insert("context".into(), v.clone());
+                    tmp
+                }
+                _ => Map::new(),
+            };
+            if let Some(im) = top_img {
+                m.entry("image".to_string()).or_insert_with(|| im.clone());
+            }
+            if let Some(ims) = top_imgs {
+                m.entry("images".to_string()).or_insert_with(|| ims.clone());
+            }
+            Some(Value::Object(m))
+        } else {
+            None
+        };
+        let st_raw = merged_state_owned
+            .as_ref()
+            .or_else(|| obj.get("state"))
+            .unwrap_or(&Value::Null);
         let state_val = match validate_state_value(st_raw) {
             Ok(v) => v,
             Err(msg) => {
@@ -1066,16 +1146,22 @@ fn default_true() -> bool {
 pub struct TrainingManager {
     pub datasets_dir: PathBuf,
     manager: Arc<ModelManager>,
+    vision: Option<Arc<NativeVisionManager>>,
     feedback_lock: AsyncMutex<()>,
     jobs: RwLock<IndexMap<String, TrainJobRecord>>,
     next_job_seq: AtomicU64,
 }
 
 impl TrainingManager {
-    pub fn new(datasets_dir: PathBuf, manager: Arc<ModelManager>) -> Arc<Self> {
+    pub fn new(
+        datasets_dir: PathBuf,
+        manager: Arc<ModelManager>,
+        vision: Option<Arc<NativeVisionManager>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             datasets_dir,
             manager,
+            vision,
             feedback_lock: AsyncMutex::new(()),
             jobs: RwLock::new(IndexMap::new()),
             next_job_seq: AtomicU64::new(1),
@@ -1287,15 +1373,33 @@ impl TrainingManager {
             });
         }
 
-        let canonical_base = normalise_builtin_model(&req.base_model)
-            .unwrap_or(req.base_model.trim())
-            .to_string();
-        if self.manager.checkpoint_path(&canonical_base).await.is_none() {
-            return Err(DatasetValidationFailure {
-                detail: format!("Base model checkpoint '{canonical_base}' not found on server."),
-                errors: Vec::new(),
-            });
-        }
+        let is_vision = is_vision_base_alias(&req.base_model);
+        let canonical_base = if is_vision {
+            if self.vision.is_none() {
+                return Err(DatasetValidationFailure {
+                    detail: "Vision checkpoint is not configured on server (--vision-model / LAYA_VISION_MODEL).".into(),
+                    errors: Vec::new(),
+                });
+            }
+            if mode == "finetune" {
+                return Err(DatasetValidationFailure {
+                    detail: "Vision training supports 'calibrate', 'lora', and 'lora+calibrate' (use 'lora+calibrate' instead of 'finetune').".into(),
+                    errors: Vec::new(),
+                });
+            }
+            "vision".to_string()
+        } else {
+            let cb = normalise_builtin_model(&req.base_model)
+                .unwrap_or(req.base_model.trim())
+                .to_string();
+            if self.manager.checkpoint_path(&cb).await.is_none() {
+                return Err(DatasetValidationFailure {
+                    detail: format!("Base model checkpoint '{cb}' not found on server."),
+                    errors: Vec::new(),
+                });
+            }
+            cb
+        };
 
         // Load & strictly validate dataset immediately (returns 422 before queuing if malformed!)
         let validated = if let Some(ref csv_text) = req.csv {
@@ -1461,12 +1565,26 @@ impl TrainingManager {
         questions_json_path: PathBuf,
         validated: ValidatedDataset,
     ) {
-        let Some(base_ckpt_dir) = self.manager.checkpoint_path(&canonical_base).await else {
-            self.fail_job(&job_id, format!("Base checkpoint '{canonical_base}' missing.")).await;
-            return;
+        let is_vision = canonical_base == "vision";
+        let base_ckpt_dir = if is_vision {
+            let Some(ref vm) = self.vision else {
+                self.fail_job(&job_id, "Vision manager not configured on server.".into())
+                    .await;
+                return;
+            };
+            vm.model_path().to_path_buf()
+        } else {
+            let Some(p) = self.manager.checkpoint_path(&canonical_base).await else {
+                self.fail_job(&job_id, format!("Base checkpoint '{canonical_base}' missing."))
+                    .await;
+                return;
+            };
+            p
         };
 
-        let output_dir = if mode == "finetune" {
+        let output_dir = if is_vision {
+            self.resolve_vision_lora_output_dir()
+        } else if mode == "finetune" {
             self.manager
                 .cfg
                 .models_dir
@@ -1482,6 +1600,19 @@ impl TrainingManager {
             return;
         }
 
+        if is_vision && mode == "calibrate" {
+            self.run_native_rust_vision_calibration(
+                &job_id,
+                &adapter_name,
+                &output_dir,
+                lang.as_deref(),
+                auto_reload,
+                validated,
+            )
+            .await;
+            return;
+        }
+
         let ckpt_has_hf_tok = base_ckpt_dir.join("tokenizer/tokenizer.json").is_file()
             || base_ckpt_dir.join("tokenizer.json").is_file();
         let forced_script = std::env::var("LAYA_TRAIN_SCRIPT")
@@ -1492,7 +1623,7 @@ impl TrainingManager {
 
         let use_python_worker = if let Some((ref py, ref script)) = worker_pair {
             let _ = (py, script);
-            mode != "calibrate" || ckpt_has_hf_tok || forced_script
+            is_vision || mode != "calibrate" || ckpt_has_hf_tok || forced_script
         } else {
             false
         };
@@ -1509,6 +1640,7 @@ impl TrainingManager {
                 &output_dir,
                 &adapter_name,
                 &target_model,
+                is_vision,
                 &mode,
                 &device,
                 rank,
@@ -1542,6 +1674,15 @@ impl TrainingManager {
         }
     }
 
+    fn resolve_vision_lora_output_dir(&self) -> PathBuf {
+        if let Some(ref vm) = self.vision
+            && let Some(ld) = vm.loras_dir()
+        {
+            return ld.join("vision");
+        }
+        self.resolve_lora_output_dir().join("vision")
+    }
+
     fn resolve_lora_output_dir(&self) -> PathBuf {
         if let Some(ref ld) = self.manager.cfg.loras_dir {
             return ld.clone();
@@ -1572,6 +1713,7 @@ impl TrainingManager {
         output_dir: &Path,
         adapter_name: &str,
         target_model: &str,
+        is_vision: bool,
         mode: &str,
         device: &str,
         rank: usize,
@@ -1698,19 +1840,33 @@ impl TrainingManager {
                             None
                         }
                     };
-                    match self
-                        .manager
-                        .load_or_reload_model(
-                            target_model,
-                            None,
-                            None,
-                            explicit_path.as_deref(),
-                            true,
-                        )
-                        .await
-                    {
-                        Ok(_) => reloaded = true,
-                        Err(e) => reload_err = Some(e.to_string()),
+                    if is_vision {
+                        if let Some(ref vm) = self.vision {
+                            match vm
+                                .ensure_adapter_loaded(adapter_name, explicit_path.as_deref(), true)
+                                .await
+                            {
+                                Ok(_) => reloaded = true,
+                                Err(e) => reload_err = Some(e.to_string()),
+                            }
+                        } else {
+                            reload_err = Some("vision manager unavailable for hot-reload".into());
+                        }
+                    } else {
+                        match self
+                            .manager
+                            .load_or_reload_model(
+                                target_model,
+                                None,
+                                None,
+                                explicit_path.as_deref(),
+                                true,
+                            )
+                            .await
+                        {
+                            Ok(_) => reloaded = true,
+                            Err(e) => reload_err = Some(e.to_string()),
+                        }
                     }
                 }
 
@@ -1821,6 +1977,103 @@ impl TrainingManager {
                     Some(&cal_out.st_path),
                     true,
                 )
+                .await
+            {
+                Ok(_) => reloaded = true,
+                Err(e) => reload_err = Some(e.to_string()),
+            }
+        }
+
+        let mut guard = self.jobs.write().await;
+        if let Some(j) = guard.get_mut(job_id) {
+            j.status = "completed".into();
+            j.step = Some(1);
+            j.total_steps = Some(1);
+            j.loss = cal_out.after.val_nll;
+            j.val_acc = cal_out.after.val_acc;
+            j.before = Some(cal_out.before);
+            j.after = Some(cal_out.after);
+            j.recommended_min_confidence = Some(cal_out.recommended_min_confidence);
+            j.passed_gate = Some(true);
+            j.artifact_path = Some(cal_out.st_path.display().to_string());
+            j.config_path = Some(cal_out.cfg_path.display().to_string());
+            j.reloaded = reloaded;
+            j.reload_error = reload_err;
+            j.finished_at_ms = Some(now_epoch_ms());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_native_rust_vision_calibration(
+        &self,
+        job_id: &str,
+        adapter_name: &str,
+        output_dir: &Path,
+        lang: Option<&str>,
+        auto_reload: bool,
+        validated: ValidatedDataset,
+    ) {
+        {
+            let mut guard = self.jobs.write().await;
+            if let Some(j) = guard.get_mut(job_id) {
+                j.status = "running".into();
+                j.engine = "native-rust-vision-calibrate".into();
+                j.train_rows = Some(validated.rows.len());
+                j.val_rows = Some(validated.rows.len());
+                j.epochs = 1;
+                j.epoch = Some(1);
+            }
+        }
+
+        let Some(ref vm) = self.vision else {
+            self.fail_job(job_id, "Vision manager not configured on server.".into())
+                .await;
+            return;
+        };
+
+        let runner = match vm.ensure_loaded(None, None).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.fail_job(job_id, format!("Failed loading vision runner: {e}"))
+                    .await;
+                return;
+            }
+        };
+
+        let out_dir_buf = output_dir.to_path_buf();
+        let ad_name_owned = adapter_name.to_string();
+        let lang_owned = lang.map(str::to_string);
+
+        let cal_res = tokio::task::spawn_blocking(move || {
+            calibrate_on_vision_runner(
+                &runner,
+                &validated,
+                &ad_name_owned,
+                lang_owned.as_deref(),
+                &out_dir_buf,
+            )
+        })
+        .await;
+
+        let cal_out = match cal_res {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                self.fail_job(job_id, format!("Native vision calibration failed: {e}"))
+                    .await;
+                return;
+            }
+            Err(e) => {
+                self.fail_job(job_id, format!("Native vision calibration panicked: {e}"))
+                    .await;
+                return;
+            }
+        };
+
+        let mut reloaded = false;
+        let mut reload_err = None;
+        if auto_reload {
+            match vm
+                .ensure_adapter_loaded(adapter_name, Some(&cal_out.st_path), true)
                 .await
             {
                 Ok(_) => reloaded = true,
@@ -2165,6 +2418,115 @@ fn calibrate_on_runner(
     let mut st_meta = HashMap::new();
     st_meta.insert("calibration_only".to_string(), "true".to_string());
     st_meta.insert("base_model".to_string(), base_model.to_string());
+    st_meta.insert("adapter_config".to_string(), serde_json::to_string(&cfg_val)?);
+    let st_bytes = write_safetensors_bytes(&[], Some(&st_meta))?;
+    let st_path = output_dir.join(format!("{adapter_name}.safetensors"));
+    std::fs::write(&st_path, st_bytes)?;
+
+    Ok(NativeCalibrateOutput {
+        before,
+        after,
+        recommended_min_confidence,
+        st_path,
+        cfg_path,
+    })
+}
+
+fn calibrate_on_vision_runner(
+    runner: &VisionModelRunner,
+    validated: &ValidatedDataset,
+    adapter_name: &str,
+    lang: Option<&str>,
+    output_dir: &Path,
+) -> Result<NativeCalibrateOutput> {
+    let qset = QuestionSet::from_json(&validated.questions)?;
+    let opts = PredictOptions {
+        lang: lang.map(str::to_string),
+        ..PredictOptions::default()
+    };
+
+    let mut samples: Vec<SampleLogits> = Vec::with_capacity(validated.rows.len() * qset.items.len());
+    for row in &validated.rows {
+        let (refs, state_text) = extract_vision_refs(Some(&row.state), None, None)?;
+        let images = resolve_training_image_refs(&refs)?;
+        let (row_qset, fwd_out) =
+            runner.predict_raw_logits(&images, &state_text, &validated.questions, None, &opts)?;
+        let max_k = fwd_out.max_k;
+        for (q_idx, (qid, q)) in row_qset.items.iter().enumerate() {
+            let opt_k = q.option_count();
+            let lg = fwd_out.logits[q_idx * max_k..q_idx * max_k + opt_k].to_vec();
+            let target_idx = extract_target_index(q, &row.labels[qid]);
+            let base_t = runner.cfg.temperature_for(q.question_type(), opt_k);
+            samples.push(SampleLogits {
+                qtype: q.question_type(),
+                bucket: temp_bucket(q.question_type(), opt_k),
+                logits: lg,
+                target_idx,
+                base_temp: base_t,
+            });
+        }
+    }
+
+    let before = evaluate_samples(&samples, |s| s.base_temp);
+
+    let mut fitted_qtype = runner.cfg.temperature;
+    for qt in [QuestionType::Choice, QuestionType::Score, QuestionType::Noul] {
+        let sub: Vec<&SampleLogits> = samples.iter().filter(|s| s.qtype == qt).collect();
+        if !sub.is_empty() {
+            fitted_qtype[qt as usize] = fit_optimal_temperature(&sub);
+        }
+    }
+
+    let mut by_bucket: HashMap<String, Vec<&SampleLogits>> = HashMap::new();
+    for s in &samples {
+        by_bucket.entry(s.bucket.clone()).or_default().push(s);
+    }
+    let mut fitted_buckets: HashMap<String, f64> = HashMap::new();
+    for (bkey, group) in by_bucket {
+        if group.len() >= 4 {
+            fitted_buckets.insert(bkey, fit_optimal_temperature(&group));
+        }
+    }
+
+    let after = evaluate_samples(&samples, |s| {
+        fitted_buckets
+            .get(&s.bucket)
+            .copied()
+            .unwrap_or(fitted_qtype[s.qtype as usize])
+    });
+    let recommended_min_confidence = recommend_threshold(&samples, |s| {
+        fitted_buckets
+            .get(&s.bucket)
+            .copied()
+            .unwrap_or(fitted_qtype[s.qtype as usize])
+    });
+
+    let mut cfg_map = Map::new();
+    cfg_map.insert("r".into(), json!(0));
+    cfg_map.insert("lora_alpha".into(), json!(0.0));
+    cfg_map.insert("base_model_name_or_path".into(), json!("vision"));
+    cfg_map.insert("temperature".into(), json!(fitted_qtype));
+    cfg_map.insert("temperature_by_options".into(), json!(fitted_buckets));
+    if let Some(lg) = lang.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut lm = Map::new();
+        lm.insert(
+            lg.to_ascii_lowercase(),
+            json!({
+                "temperature": fitted_qtype,
+                "temperature_by_options": fitted_buckets,
+            }),
+        );
+        cfg_map.insert("lang_temperatures".into(), Value::Object(lm));
+    }
+
+    let cfg_val = Value::Object(cfg_map);
+    let cfg_bytes = serde_json::to_vec_pretty(&cfg_val)?;
+    let cfg_path = output_dir.join(format!("{adapter_name}.adapter_config.json"));
+    std::fs::write(&cfg_path, &cfg_bytes)?;
+
+    let mut st_meta = HashMap::new();
+    st_meta.insert("calibration_only".to_string(), "true".to_string());
+    st_meta.insert("base_model".to_string(), "vision".to_string());
     st_meta.insert("adapter_config".to_string(), serde_json::to_string(&cfg_val)?);
     let st_bytes = write_safetensors_bytes(&[], Some(&st_meta))?;
     let st_path = output_dir.join(format!("{adapter_name}.safetensors"));

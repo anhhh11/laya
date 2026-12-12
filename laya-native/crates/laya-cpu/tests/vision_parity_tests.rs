@@ -1,10 +1,10 @@
 //! Golden parity & preprocessing tests for `laya-core::vision` + `laya-cpu::CpuVisionBackend`.
 
 use laya_core::vision::{
-    ImageRef, VisionModelRunner, VisionTokenizer, VisionWeights, decode_image_inline,
+    ImageRef, VisionAdapter, VisionModelRunner, VisionTokenizer, VisionWeights, decode_image_inline,
     extract_vision_refs, make_synthetic_golden_scene, preprocess_image_to_patches,
 };
-use laya_core::{PredictOptions, QuantFormat};
+use laya_core::{PredictOptions, QuantFormat, QuestionType};
 use laya_cpu::CpuVisionBackend;
 use serde_json::json;
 use std::path::Path;
@@ -33,6 +33,59 @@ fn test_vision_preprocess_and_ref_extraction() {
     let decoded = decode_image_inline(tiny_png_uri).unwrap();
     assert_eq!((decoded.width, decoded.height), (1, 1));
     assert_eq!(decoded.data, vec![255, 0, 0]);
+}
+
+#[test]
+fn test_vision_adapter_load_and_temperature_resolution() {
+    let cal_cfg = r#"{
+        "base_model_name_or_path": "vision",
+        "temperature": [1.8, 1.4, 0.9],
+        "temperature_by_options": { "choice:3-5": 2.2 },
+        "lang_temperatures": {
+            "vi": { "temperature": [1.5, 1.3, 0.85], "temperature_by_options": { "choice:3-5": 1.95 } }
+        }
+    }"#;
+    let cal = VisionAdapter::from_config_only("cal-only", cal_cfg, 1).expect("parse cal-only");
+    assert!(cal.is_calibration_only());
+    assert!(!cal.has_vision_tower_deltas());
+    assert_eq!(cal.memory_bytes(), 0);
+    assert_eq!(cal.resolve_temperature(QuestionType::Choice, 4, None), Some(2.2));
+    assert_eq!(cal.resolve_temperature(QuestionType::Choice, 2, None), Some(1.8));
+    assert_eq!(cal.resolve_temperature(QuestionType::Choice, 4, Some("vi-VN")), Some(1.95));
+    assert_eq!(cal.resolve_temperature(QuestionType::Noul, 2, Some("vi")), Some(0.85));
+
+    // SmolLM2-only Vision LoRA
+    let st_text = VisionAdapter::build_synthetic_safetensors(576, 192, 1536, 2, 4, 8.0, 0.02, None)
+        .expect("build synthetic text lora");
+    let ad_text = VisionAdapter::from_bytes("vis-lora-text", st_text, Some(cal_cfg), 2)
+        .expect("load synthetic text lora");
+    assert!(!ad_text.is_calibration_only());
+    assert!(!ad_text.has_vision_tower_deltas());
+    assert_eq!(ad_text.text_layers.len(), 2);
+    assert_eq!(ad_text.rank, 4);
+    assert_eq!(ad_text.alpha, 8.0);
+    assert!(ad_text.memory_bytes() > 0);
+    assert_eq!(ad_text.resolve_temperature(QuestionType::Choice, 4, None), Some(2.2));
+
+    // Full Vision Tower + Connector + SmolLM2 LoRA
+    let st_full = VisionAdapter::build_synthetic_safetensors(
+        576,
+        192,
+        1536,
+        2,
+        4,
+        8.0,
+        0.02,
+        Some((768, 12288, 2)),
+    )
+    .expect("build synthetic full lora");
+    let ad_full = VisionAdapter::from_bytes("vis-lora-full", st_full, None, 3)
+        .expect("load synthetic full lora");
+    assert!(!ad_full.is_calibration_only());
+    assert!(ad_full.has_vision_tower_deltas());
+    assert_eq!(ad_full.vision_layers.len(), 2);
+    assert!(ad_full.connector.is_some());
+    assert_eq!(ad_full.text_layers.len(), 2);
 }
 
 #[test]

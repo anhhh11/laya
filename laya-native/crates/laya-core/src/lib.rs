@@ -41,10 +41,10 @@ pub use sequence::{
 };
 pub use tokenizer::{HfTokenizer, LayaTokenizer, SpecialTokens};
 pub use vision::{
-    ImageRef, LlamaLayerWeights, RgbImage, SiglipLayerWeights, VisionBackend,
-    VisionCheckpointConfig, VisionForwardBatch, VisionForwardOutput, VisionModelRunner,
-    VisionWeights, decode_image_bytes, decode_image_inline, extract_vision_refs,
-    preprocess_image_to_patches,
+    ImageRef, LlamaLayerWeights, RgbImage, SiglipLayerWeights, VisionAdapter, VisionBackend,
+    VisionCheckpointConfig, VisionForwardBatch, VisionForwardOutput, VisionLlamaLoraDeltas,
+    VisionModelRunner, VisionSiglipLoraDeltas, VisionWeights, decode_image_bytes,
+    decode_image_inline, extract_vision_refs, preprocess_image_to_patches,
 };
 pub use weights::{
     ActHeadWeights, DecisionHeadLayerWeights, EmbeddingStore, EncoderLayerWeights,

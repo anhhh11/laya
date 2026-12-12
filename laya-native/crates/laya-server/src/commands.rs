@@ -1080,7 +1080,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
     let loras_dir = resolve_default_loras_dir(args.loras_dir.clone(), models_dir.as_deref());
     let mgr_cfg = ManagerConfig {
         models_dir,
-        loras_dir,
+        loras_dir: loras_dir.clone(),
         default_device: args.device.clone(),
         default_quant: quant,
         threads,
@@ -1112,6 +1112,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let vision_cfg = args.vision_model.clone().map(|dir| NativeVisionConfig {
         model_dir: dir,
+        loras_dir: loras_dir.clone(),
         device: args.vision_device.clone(),
         quant: args.vision_quant.clone(),
         threads,
@@ -1396,7 +1397,7 @@ pub async fn run_mcp(args: McpArgs) -> Result<()> {
     let threads = parse_threads_spec(&args.threads)?;
     let mgr_cfg = ManagerConfig {
         models_dir,
-        loras_dir,
+        loras_dir: loras_dir.clone(),
         default_device: args.device,
         default_quant: quant,
         threads,
@@ -1423,6 +1424,7 @@ pub async fn run_mcp(args: McpArgs) -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(|dir| NativeVisionConfig {
             model_dir: PathBuf::from(dir),
+            loras_dir: loras_dir.clone(),
             device: std::env::var("LAYA_VISION_DEVICE").unwrap_or_else(|_| "auto".into()),
             quant: std::env::var("LAYA_VISION_QUANT").unwrap_or_else(|_| "auto".into()),
             threads,

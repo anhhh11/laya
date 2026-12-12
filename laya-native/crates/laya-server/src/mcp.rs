@@ -380,6 +380,25 @@ async fn execute_tool_call(
                 }
                 Some(_) => return Err("'model' must be a string.".into()),
             };
+            if is_vision_payload(&args) {
+                let ad_opt = crate::vision::parse_vision_adapter_name(explicit_model)
+                    .map_err(|e| e.to_string())?;
+                let mut out = Map::new();
+                out.insert("model".into(), json!("vision"));
+                out.insert("repo".into(), json!("thaitea/laya-vision"));
+                out.insert(
+                    "reason".into(),
+                    json!(if ad_opt.is_some() {
+                        "explicit vision adapter"
+                    } else {
+                        "multimodal image input"
+                    }),
+                );
+                if let Some(ad) = ad_opt {
+                    out.insert("adapter".into(), json!(ad));
+                }
+                return Ok(Value::Object(out));
+            }
             let rd = state.manager.resolve_route(
                 state_val,
                 &qids,
@@ -435,7 +454,7 @@ async fn execute_tool_call(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                return execute_vision_admin_load(state, dev_opt, quant_opt)
+                return execute_vision_admin_load(state, model, dev_opt, quant_opt, None, false)
                     .await
                     .map_err(|(_, msg)| msg);
             }
@@ -473,7 +492,7 @@ async fn execute_tool_call(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "'model' is required.".to_string())?;
             if is_vision_model_name(model) {
-                return execute_vision_admin_unload(state)
+                return execute_vision_admin_unload(state, model)
                     .await
                     .map_err(|(_, msg)| msg);
             }
@@ -503,6 +522,11 @@ async fn execute_tool_call(
                 return Err("Relative '..' segments are not allowed in 'path'.".into());
             }
             if let Some(m) = model_opt {
+                if is_vision_model_name(m) {
+                    return execute_vision_admin_load(state, m, None, None, path_opt.as_deref(), true)
+                        .await
+                        .map_err(|(_, msg)| msg);
+                }
                 state
                     .manager
                     .load_or_reload_model(m, None, None, path_opt.as_deref(), true)
@@ -515,11 +539,15 @@ async fn execute_tool_call(
                     "models": models,
                 }))
             } else {
-                let reloaded = state
+                let mut reloaded = state
                     .manager
                     .reload_all_active()
                     .await
                     .map_err(|e| e.to_string())?;
+                if let Some(ref vm) = state.vision {
+                    let vis_reloaded = vm.reload_all_adapters().await.map_err(|e| e.to_string())?;
+                    reloaded.extend(vis_reloaded);
+                }
                 let models = state.manager.catalog_snapshot().await;
                 Ok(json!({
                     "status": "reloaded",
@@ -601,7 +629,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "image": { "type": "string", "description": "Optional image URL (http/https), data:image/...;base64,... URI, or raw base64 string (routes to vision model)." },
                     "images": { "type": "array", "items": { "type": "string" }, "description": "Optional array of image URLs or base64 strings." },
                     "questions": { "type": "object", "description": "Non-empty map of question_id -> {type: choice|score|noul, instructions, criteria}." },
-                    "model": { "type": "string", "description": "Optional checkpoint ('multilingual', 'vision', 'english', 'typed-decisions') or 'base:lora' ('multilingual:vi-support')." },
+                    "model": { "type": "string", "description": "Optional checkpoint ('multilingual', 'vision', 'english', 'typed-decisions') or 'base:lora' ('multilingual:vi-support', 'vision:defect-qa')." },
                     "min_confidence": { "description": "Optional abstention threshold in [0.0, 1.0] or bucket map." },
                     "lang": { "type": "string", "description": "Optional ISO language code (e.g. 'vi', 'en') for per-language temperature calibration." }
                 }

@@ -76,6 +76,15 @@ LORA_PROJECTIONS: Tuple[Tuple[str, str, str], ...] = (
     ("mlp", "Wi", "wi"),
     ("mlp", "Wo", "wo2"),
 )
+VISION_TEXT_LORA_PROJECTIONS: Tuple[Tuple[str, str], ...] = (
+    ("self_attn", "q_proj"),
+    ("self_attn", "k_proj"),
+    ("self_attn", "v_proj"),
+    ("self_attn", "o_proj"),
+    ("mlp", "gate_proj"),
+    ("mlp", "up_proj"),
+    ("mlp", "down_proj"),
+)
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _MASKED_LOGIT = -1e4
 
@@ -373,9 +382,10 @@ def load_and_validate_dataset(
                 state_col = "state"
             elif "text" in headers and (not validated_shared_q or "text" not in validated_shared_q):
                 state_col = "text"
-            if state_col is None:
+            image_col: Optional[str] = "image" if "image" in headers else None
+            if state_col is None and image_col is None:
                 raise DatasetValidationError(
-                    [f"Row 1, column 'state': CSV missing 'state' (or 'text') column (headers: {headers!r})."]
+                    [f"Row 1, column 'state': CSV missing 'state' (or 'text'/'image') column (headers: {headers!r})."]
                 )
 
             raw_rows = list(reader)
@@ -383,7 +393,8 @@ def load_and_validate_dataset(
                 raise DatasetValidationError([f"CSV file '{dataset_path}' contains 0 data rows."])
 
             if validated_shared_q is None:
-                non_state_cols = [h for h in headers if h != state_col and h and h.strip()]
+                skip_cols = {c for c in (state_col, image_col) if c}
+                non_state_cols = [h for h in headers if h not in skip_cols and h and h.strip()]
                 label_col = "label" if "label" in non_state_cols else (
                     non_state_cols[0] if len(non_state_cols) == 1 else None
                 )
@@ -441,7 +452,27 @@ def load_and_validate_dataset(
                 if None in r and r[None]:
                     errors.append(f"Row {row_num}: extra unquoted comma / surplus columns {r[None]!r}.")
                     continue
-                st_val, st_err = _validate_state_value(r.get(state_col), row_num)
+                img_cell = (r.get(image_col) or "").strip() if image_col else ""
+                raw_st_cell = r.get(state_col) if state_col else None
+                if img_cell:
+                    if isinstance(raw_st_cell, str) and raw_st_cell.strip():
+                        s_trim = raw_st_cell.strip()
+                        st_obj: Any = None
+                        if s_trim.startswith("{") and s_trim.endswith("}"):
+                            try:
+                                parsed_s = json.loads(s_trim)
+                                if isinstance(parsed_s, dict):
+                                    st_obj = dict(parsed_s)
+                                    st_obj.setdefault("image", img_cell)
+                            except Exception:
+                                st_obj = None
+                        if st_obj is None:
+                            st_obj = {"image": img_cell, "text": raw_st_cell}
+                        st_val, st_err = _validate_state_value(st_obj, row_num)
+                    else:
+                        st_val, st_err = _validate_state_value({"image": img_cell}, row_num)
+                else:
+                    st_val, st_err = _validate_state_value(raw_st_cell, row_num)
                 if st_err:
                     errors.append(st_err)
                 expected_map: Dict[str, Any] = {}
@@ -485,7 +516,20 @@ def load_and_validate_dataset(
                 errors.append(f"Row {row_num}: JSONL line must be a JSON object, got {type(obj).__name__}.")
                 continue
 
-            st_val, st_err = _validate_state_value(obj.get("state"), row_num)
+            raw_st_obj = obj.get("state")
+            if obj.get("image") is not None or obj.get("images") is not None:
+                if isinstance(raw_st_obj, dict):
+                    merged_st = dict(raw_st_obj)
+                elif isinstance(raw_st_obj, str) and raw_st_obj.strip():
+                    merged_st = {"text": raw_st_obj}
+                else:
+                    merged_st = {}
+                if obj.get("image") is not None:
+                    merged_st.setdefault("image", obj["image"])
+                if obj.get("images") is not None:
+                    merged_st.setdefault("images", obj["images"])
+                raw_st_obj = merged_st
+            st_val, st_err = _validate_state_value(raw_st_obj, row_num)
             if st_err:
                 errors.append(st_err)
 
@@ -772,6 +816,552 @@ def collect_lora_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
             tensors[f"{prefix}.lora_A.weight"] = mod.lora_A.detach().float().cpu().contiguous()
             tensors[f"{prefix}.lora_B.weight"] = mod.lora_B.detach().float().cpu().contiguous()
     return tensors
+
+
+def inject_vision_text_lora(model: nn.Module, rank: int, alpha: float, seed: int = 42) -> List[nn.Parameter]:
+    """Freeze VLM base weights and inject FP32 `LoraLinear` onto SmolLM2 projections (`q/k/v/o/gate/up/down`)."""
+    if rank < 1:
+        raise ValueError(f"LoRA rank must be >= 1, got {rank!r}")
+    torch.manual_seed(seed)
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    text_model = getattr(model.encoder, "text_model", None)
+    layers = getattr(text_model, "layers", None) if text_model is not None else None
+    if layers is None or len(layers) == 0:
+        raise RuntimeError("VLM encoder has no '.text_model.layers' ModuleList for Vision LoRA injection.")
+
+    lora_params: List[nn.Parameter] = []
+    for layer in layers:
+        for parent_attr, proj_attr in VISION_TEXT_LORA_PROJECTIONS:
+            parent_mod = getattr(layer, parent_attr, None)
+            if parent_mod is None or not hasattr(parent_mod, proj_attr):
+                raise RuntimeError(f"SmolLM2 layer missing '{parent_attr}.{proj_attr}' for Vision LoRA injection.")
+            orig_linear = getattr(parent_mod, proj_attr)
+            dev = orig_linear.weight.device
+            wrapped = LoraLinear(orig_linear, rank=rank, alpha=alpha)
+            wrapped.lora_A.data = wrapped.lora_A.data.to(device=dev)
+            wrapped.lora_B.data = wrapped.lora_B.data.to(device=dev)
+            setattr(parent_mod, proj_attr, wrapped)
+            lora_params.append(wrapped.lora_A)
+            lora_params.append(wrapped.lora_B)
+    return lora_params
+
+
+def collect_vision_lora_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
+    """Extract FP32 contiguous Vision LoRA weight tensors keyed identically to `laya-core::vision::VisionAdapter`."""
+    tensors: Dict[str, torch.Tensor] = {}
+    for layer_idx, layer in enumerate(model.encoder.text_model.layers):
+        for parent_attr, proj_attr in VISION_TEXT_LORA_PROJECTIONS:
+            mod = getattr(getattr(layer, parent_attr), proj_attr)
+            if not isinstance(mod, LoraLinear):
+                raise RuntimeError(f"Vision text layer {layer_idx} {parent_attr}.{proj_attr} is not LoraLinear.")
+            prefix = f"encoder.text_model.layers.{layer_idx}.{parent_attr}.{proj_attr}"
+            tensors[f"{prefix}.lora_A.weight"] = mod.lora_A.detach().float().cpu().contiguous()
+            tensors[f"{prefix}.lora_B.weight"] = mod.lora_B.detach().float().cpu().contiguous()
+    return tensors
+
+
+@torch.no_grad()
+def build_vlm_items_with_cached_features(
+    vlm: Any,
+    rows: Sequence[Dict[str, Any]],
+    max_len: int,
+    head_max_len: int,
+    feat_cache: Dict[str, Tuple[Dict[str, Any], Optional[torch.Tensor]]],
+) -> List[Dict[str, Any]]:
+    """Build tokenized VLM items and precompute frozen SigLIP+Connector image features once per image."""
+    from laya.vlm import MASK_PREFIX_TEXT, PREFIX_TEXT, build_vlm_inputs, split_state, vlm_prefix
+
+    prefix_text = MASK_PREFIX_TEXT if vlm.model.readout == "mask" else PREFIX_TEXT
+    items: List[Dict[str, Any]] = []
+
+    for r_idx, row in enumerate(rows):
+        st = row["state"]
+        cache_key: Optional[str] = None
+        if isinstance(st, dict):
+            im_v = st.get("image")
+            ims_v = st.get("images")
+            if isinstance(im_v, str) and not ims_v:
+                cache_key = f"img:{im_v}"
+            elif im_v is None and isinstance(ims_v, list) and all(isinstance(x, str) for x in ims_v):
+                cache_key = "imgs:" + "|".join(ims_v)
+
+        if cache_key is not None and cache_key in feat_cache:
+            prefix, img_feats_cpu = feat_cache[cache_key]
+            # Extract remaining text cleanly without re-decoding image bytes
+            rest = {k: v for k, v in st.items() if k not in ("image", "images")}
+            if not rest:
+                text = ""
+            elif len(rest) == 1 and "text" in rest and isinstance(rest["text"], str):
+                text = rest["text"]
+            else:
+                from laya.common import serialize_state
+
+                text = serialize_state(rest)
+        else:
+            loaded_imgs, text = split_state(st, allow_url=True, allow_local_path=True)
+            prefix = vlm_prefix(vlm.processor, loaded_imgs, vlm.prep, prefix_text)
+            img_feats_cpu = None
+            if prefix["n_images"] > 0:
+                if prefix["raw_images"] is not None:
+                    feats = vlm.model.encode_raw_images(prefix["raw_images"])
+                else:
+                    pv = prefix["pixel_values"].to(device=vlm.device, dtype=vlm.dtype)
+                    pam = (
+                        prefix["pixel_attention_mask"].to(device=vlm.device)
+                        if prefix["pixel_attention_mask"] is not None
+                        else None
+                    )
+                    feats = vlm.model.encode_images(pv, pam)
+                img_feats_cpu = feats.detach().cpu()
+            # Drop large raw pixel tensors from cached prefix metadata; only ids + n_images are needed
+            lite_prefix = {
+                "ids": prefix["ids"],
+                "n_images": prefix["n_images"],
+                "raw_images": None,
+                "pixel_values": None,
+                "pixel_attention_mask": None,
+                "image_tile_counts": prefix.get("image_tile_counts"),
+            }
+            prefix = lite_prefix
+            if cache_key is not None:
+                feat_cache[cache_key] = (prefix, img_feats_cpu)
+
+        expected = row.get("expected") or {}
+        gold = row.get("gold") or {}
+        for qid, qspec in row["questions"].items():
+            q_int = to_internal(qid, qspec)
+            if qid in gold:
+                target = target_from_gold(q_int, gold[qid])
+            else:
+                target = target_from_expected(q_int, expected[qid], label_smoothing=0.0)
+            it = build_vlm_inputs(
+                vlm.processor,
+                text,
+                q_int,
+                max_len=max_len,
+                head_max_len=head_max_len,
+                prefix=prefix,
+                prep=vlm.prep,
+                readout=vlm.model.readout,
+                allow_url=True,
+                allow_local_path=True,
+            )
+            it["qtype"] = QTYPES[q_int["t"]]
+            it["target"] = [float(x) for x in target]
+            it["k"] = len(target)
+            it["img_feats"] = img_feats_cpu
+            items.append(it)
+    return items
+
+
+def _forward_vlm_logits(
+    vlm: Any,
+    chunk: Sequence[Dict[str, Any]],
+    pad_id: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from laya.vlm import collate_vlm
+
+    b = collate_vlm(list(chunk), pad_id, with_pixels=False)
+    input_ids = b["input_ids"].to(device)
+    attention_mask = b["attention_mask"].to(device)
+    marker_pos = b["marker_pos"].to(device)
+    marker_mask = b["marker_mask"].to(device)
+    qtype = b["qtype"].to(device)
+    option_span = b["option_span"].to(device) if b.get("option_span") is not None else None
+
+    feat_parts = [it["img_feats"] for it in chunk if it.get("img_feats") is not None]
+    cat_feats = (
+        torch.cat(feat_parts, dim=0).to(device=device, dtype=vlm.dtype)
+        if feat_parts
+        else None
+    )
+    logits, _act = vlm.model(
+        input_ids,
+        attention_mask,
+        marker_pos,
+        marker_mask,
+        qtype,
+        image_hidden_states=cat_feats,
+        option_span=option_span,
+    )
+    max_k = int(marker_mask.size(1))
+    tgt = torch.zeros((len(chunk), max_k), dtype=torch.float32, device=device)
+    for i, it in enumerate(chunk):
+        t_vals = it["target"]
+        tgt[i, : len(t_vals)] = torch.tensor(t_vals, dtype=torch.float32, device=device)
+    return logits.float(), tgt, marker_mask, qtype
+
+
+@torch.no_grad()
+def collect_vlm_eval_records(
+    vlm: Any,
+    items: Sequence[Dict[str, Any]],
+    pad_id: int,
+    device: torch.device,
+    batch_size: int = 8,
+) -> List[Tuple[int, np.ndarray, np.ndarray, int]]:
+    was_training = vlm.model.training
+    vlm.model.eval()
+    records: List[Tuple[int, np.ndarray, np.ndarray, int]] = []
+    for start in range(0, len(items), batch_size):
+        chunk = items[start : start + batch_size]
+        logits_t, _tgt, _mask, _qt = _forward_vlm_logits(vlm, chunk, pad_id, device)
+        logits_np = logits_t.cpu().numpy()
+        for row_logits, it in zip(logits_np, chunk):
+            k = int(it["k"])
+            records.append(
+                (
+                    int(it["qtype"]),
+                    np.asarray(row_logits[:k], dtype=np.float32),
+                    np.asarray(it["target"][:k], dtype=np.float32),
+                    k,
+                )
+            )
+    if was_training:
+        vlm.model.train()
+    return records
+
+
+def run_vision_gradient_training(
+    vlm: Any,
+    train_items: Sequence[Dict[str, Any]],
+    val_items: Sequence[Dict[str, Any]],
+    lora_params: List[nn.Parameter],
+    pad_id: int,
+    device: torch.device,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    seed: int,
+    base_temp: Sequence[float],
+    base_by_opt: Optional[Dict[str, float]],
+    base_lang_temps: Optional[Dict[str, Any]],
+    lang: Optional[str],
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Tuple[float, float, float]:
+    """Train Vision LoRA weights (FP32 AdamW over frozen FP16 SmolLM2 + FP32 Decision Head) with best-val restore."""
+    use_scaler = device.type == "cuda" and vlm.dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+
+    vlm.model.eval()
+    _disable_dropout(vlm.model)
+
+    optimizer = torch.optim.AdamW([{"params": lora_params, "lr": lr}], weight_decay=0.01)
+    steps_per_epoch = max(1, math.ceil(len(train_items) / batch_size))
+    total_steps = steps_per_epoch * epochs
+    warmup_steps = min(2, max(0, total_steps // 10))
+
+    def set_step_lr(step_zero_idx: int) -> None:
+        if warmup_steps > 0 and step_zero_idx < warmup_steps:
+            mult = float(step_zero_idx + 1) / float(warmup_steps + 1)
+        elif total_steps <= warmup_steps + 1:
+            mult = 1.0
+        else:
+            prog = float(step_zero_idx - warmup_steps) / float(max(1, total_steps - warmup_steps - 1))
+            mult = 0.20 + 0.80 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, prog))))
+        for group in optimizer.param_groups:
+            group["lr"] = lr * mult
+
+    torch.manual_seed(seed)
+    pre_train_recs = collect_vlm_eval_records(vlm, train_items, pad_id, device, batch_size=max(4, batch_size))
+    pre_train_loss = _pairs_mean_nll([(z, t) for _qt, z, t, _k in pre_train_recs], 1.0)
+
+    best_val_nll = float("inf")
+    best_val_acc = -1.0
+    best_lora_snap: Optional[Dict[str, torch.Tensor]] = None
+    latest_val_acc = 0.0
+    if val_items:
+        init_recs = collect_vlm_eval_records(vlm, val_items, pad_id, device, batch_size=max(4, batch_size))
+        init_m = compute_metrics(init_recs, base_temp, base_by_opt, base_lang_temps, lang)
+        latest_val_acc = init_m["val_acc"]
+        best_val_nll = init_m["val_nll"]
+        best_val_acc = init_m["val_acc"]
+        best_lora_snap = {k: v.clone() for k, v in collect_vision_lora_state_dict(vlm.model).items()}
+
+    emit_stride = 1 if total_steps <= 50 else max(1, total_steps // 50)
+    global_step = 0
+
+    for epoch in range(epochs):
+        epoch_items = list(train_items)
+        random.Random(seed + epoch).shuffle(epoch_items)
+        vlm.model.train()
+        _disable_dropout(vlm.model)
+
+        for start in range(0, len(epoch_items), batch_size):
+            set_step_lr(global_step)
+            optimizer.zero_grad(set_to_none=True)
+            chunk = epoch_items[start : start + batch_size]
+            logits, target, marker_mask, qtype = _forward_vlm_logits(vlm, chunk, pad_id, device)
+            loss = compute_decision_loss(logits, target, marker_mask, qtype)
+
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
+                optimizer.step()
+
+            loss_val = float(loss.detach().item())
+            global_step += 1
+
+            is_epoch_end = (start + batch_size) >= len(epoch_items)
+            if is_epoch_end and val_items:
+                val_recs = collect_vlm_eval_records(vlm, val_items, pad_id, device, batch_size=max(4, batch_size))
+                vm = compute_metrics(val_recs, base_temp, base_by_opt, base_lang_temps, lang)
+                latest_val_acc = vm["val_acc"]
+                # Track best validation snapshot (prioritise accuracy improvements & lower NLL)
+                if (vm["val_acc"] > best_val_acc + 1e-6) or (
+                    abs(vm["val_acc"] - best_val_acc) <= 1e-6 and vm["val_nll"] < best_val_nll
+                ):
+                    best_val_acc = vm["val_acc"]
+                    best_val_nll = vm["val_nll"]
+                    best_lora_snap = {k: v.clone() for k, v in collect_vision_lora_state_dict(vlm.model).items()}
+
+            if on_progress is not None and (is_epoch_end or global_step % emit_stride == 0):
+                on_progress(
+                    {
+                        "event": "progress",
+                        "epoch": epoch + 1,
+                        "epochs": epochs,
+                        "step": global_step,
+                        "total_steps": total_steps,
+                        "loss": round(loss_val, 6),
+                        "val_acc": latest_val_acc,
+                    }
+                )
+
+    if best_lora_snap is not None:
+        # Restore best validation epoch LoRA weights so small datasets never overfit
+        for layer_idx, layer in enumerate(vlm.model.encoder.text_model.layers):
+            for parent_attr, proj_attr in VISION_TEXT_LORA_PROJECTIONS:
+                mod = getattr(getattr(layer, parent_attr), proj_attr)
+                prefix = f"encoder.text_model.layers.{layer_idx}.{parent_attr}.{proj_attr}"
+                mod.lora_A.data.copy_(best_lora_snap[f"{prefix}.lora_A.weight"].to(mod.lora_A.device))
+                mod.lora_B.data.copy_(best_lora_snap[f"{prefix}.lora_B.weight"].to(mod.lora_B.device))
+
+    vlm.model.eval()
+    post_train_recs = collect_vlm_eval_records(vlm, train_items, pad_id, device, batch_size=max(4, batch_size))
+    post_train_loss = _pairs_mean_nll([(z, t) for _qt, z, t, _k in post_train_recs], 1.0)
+    return pre_train_loss, post_train_loss, latest_val_acc
+
+
+def run_vision_worker(
+    args: argparse.Namespace,
+    emit: Callable[[Dict[str, Any]], None],
+    train_rows: Sequence[Dict[str, Any]],
+    val_rows: Sequence[Dict[str, Any]],
+    device: torch.device,
+    t0: float,
+) -> int:
+    """Execute Vision Calibration (`calibrate`) or Vision LoRA (`lora` / `lora+calibrate`) on SmolVLM-201M."""
+    from laya.vlm import VLMAgent
+
+    if args.mode == "finetune":
+        raise ValueError("Vision training supports 'calibrate', 'lora', and 'lora+calibrate' (not full 'finetune').")
+
+    vlm = VLMAgent(
+        model_id_or_path=args.base_model_dir,
+        device=str(device),
+        dtype="auto",
+        allow_url=True,
+        allow_local_path=True,
+    )
+    cfg = vlm.cfg
+    max_len = int(cfg.get("max_len", 1024))
+    head_max_len = int(cfg.get("head_max_len", 256))
+    pad_id = vlm.processor.tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = vlm.processor.tokenizer.eos_token_id or 0
+
+    feat_cache: Dict[str, Tuple[Dict[str, Any], Optional[torch.Tensor]]] = {}
+    train_items = build_vlm_items_with_cached_features(vlm, train_rows, max_len, head_max_len, feat_cache)
+    val_items = build_vlm_items_with_cached_features(vlm, val_rows, max_len, head_max_len, feat_cache)
+    all_items = list(train_items) + list(val_items)
+
+    if args.mode == "calibrate":
+        calib_fit_items = train_items if len(val_items) >= 12 else all_items
+        eval_items = val_items if len(val_items) >= 12 else all_items
+    else:
+        eval_items = val_items if val_items else train_items
+        calib_fit_items = eval_items
+
+    base_temp = [
+        clamp_temperature(float(x), TEMP_MIN, TEMP_MAX)
+        for x in (cfg.get("temperature") or [1.0, 1.0, 1.0])
+    ]
+    while len(base_temp) < 3:
+        base_temp.append(1.0)
+    base_by_opt = {
+        str(k): clamp_temperature(float(v), TEMP_MIN, TEMP_MAX)
+        for k, v in (cfg.get("temperature_by_options") or {}).items()
+    }
+    base_lang_temps = cfg.get("lang_temperatures") if isinstance(cfg.get("lang_temperatures"), dict) else None
+
+    eval_bs = max(4, min(8, args.batch_size))
+    base_eval_records = collect_vlm_eval_records(vlm, eval_items, pad_id, device, batch_size=eval_bs)
+    before_metrics = compute_metrics(base_eval_records, base_temp, base_by_opt, base_lang_temps, args.lang)
+    emit(
+        {
+            "event": "baseline",
+            "val_acc": before_metrics["val_acc"],
+            "val_nll": before_metrics["val_nll"],
+            "val_ece": before_metrics["val_ece"],
+            "val_brier": before_metrics["val_brier"],
+        }
+    )
+
+    train_loss_start: Optional[float] = None
+    train_loss_end: Optional[float] = None
+    calib_result: Optional[Dict[str, Any]] = None
+    lora_tensors: Optional[Dict[str, torch.Tensor]] = None
+
+    if args.mode == "calibrate":
+        fit_records = (
+            base_eval_records
+            if calib_fit_items is eval_items
+            else collect_vlm_eval_records(vlm, calib_fit_items, pad_id, device, batch_size=eval_bs)
+        )
+        calib_result = calibrate_records(fit_records, base_cfg=cfg, lang=args.lang)
+        after_metrics = compute_metrics(
+            base_eval_records,
+            calib_result["temperature"],
+            calib_result["temperature_by_options"],
+            calib_result["lang_temperatures"],
+            args.lang,
+        )
+        emit(
+            {
+                "event": "progress",
+                "epoch": 1,
+                "epochs": 1,
+                "step": 1,
+                "total_steps": 1,
+                "loss": after_metrics["val_nll"],
+                "val_acc": after_metrics["val_acc"],
+            }
+        )
+        artifact_path, config_path = save_adapter_artifacts(
+            output_dir=args.output_dir,
+            adapter_name=args.adapter_name,
+            base_model_name="vision",
+            rank=0,
+            alpha=0.0,
+            lora_tensors=None,
+            calibration=calib_result,
+        )
+        rec_min_conf = calib_result["recommended_min_confidence"]
+    else:
+        lora_params = inject_vision_text_lora(vlm.model, rank=args.rank, alpha=args.alpha, seed=args.seed)
+        train_bs = max(1, min(args.batch_size, 8))
+        train_loss_start, train_loss_end, _ = run_vision_gradient_training(
+            vlm=vlm,
+            train_items=train_items,
+            val_items=eval_items,
+            lora_params=lora_params,
+            pad_id=pad_id,
+            device=device,
+            epochs=args.epochs,
+            batch_size=train_bs,
+            lr=args.lr,
+            seed=args.seed,
+            base_temp=base_temp,
+            base_by_opt=base_by_opt,
+            base_lang_temps=base_lang_temps,
+            lang=args.lang,
+            on_progress=emit,
+        )
+        post_eval_records = collect_vlm_eval_records(vlm, eval_items, pad_id, device, batch_size=eval_bs)
+        if args.mode == "lora+calibrate":
+            calib_result = calibrate_records(post_eval_records, base_cfg=cfg, lang=args.lang)
+            after_metrics = compute_metrics(
+                post_eval_records,
+                calib_result["temperature"],
+                calib_result["temperature_by_options"],
+                calib_result["lang_temperatures"],
+                args.lang,
+            )
+            rec_min_conf = calib_result["recommended_min_confidence"]
+        else:
+            after_metrics = compute_metrics(
+                post_eval_records, base_temp, base_by_opt, base_lang_temps, args.lang
+            )
+            rec_min_conf = calibrate_records(post_eval_records, base_cfg=cfg, lang=args.lang)[
+                "recommended_min_confidence"
+            ]
+
+        lora_tensors = collect_vision_lora_state_dict(vlm.model)
+        artifact_path, config_path = save_adapter_artifacts(
+            output_dir=args.output_dir,
+            adapter_name=args.adapter_name,
+            base_model_name="vision",
+            rank=args.rank,
+            alpha=args.alpha,
+            lora_tensors=lora_tensors,
+            calibration=calib_result,
+        )
+
+    finite_ok = all(
+        math.isfinite(float(after_metrics[k]))
+        for k in ("val_acc", "val_nll", "val_ece", "val_brier")
+    )
+    if args.mode == "calibrate":
+        passed_gate = finite_ok and (after_metrics["val_nll"] <= before_metrics["val_nll"] + 1e-4)
+    else:
+        passed_gate = finite_ok and (
+            after_metrics["val_acc"] >= before_metrics["val_acc"] - 1e-6
+            or after_metrics["val_nll"] <= before_metrics["val_nll"] + 0.05
+        )
+
+    reload_spec = f"vision:{args.adapter_name}"
+    reloaded = False
+    reload_error: Optional[str] = None
+    if args.reload_url and passed_gate:
+        reloaded, reload_error = trigger_hot_reload(args.reload_url, reload_spec, api_key=args.api_key)
+
+    peak_vram_mb = (
+        round(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0), 2)
+        if device.type == "cuda"
+        else 0.0
+    )
+    elapsed_sec = round(time.perf_counter() - t0, 3)
+
+    done_event: Dict[str, Any] = {
+        "event": "done",
+        "mode": args.mode,
+        "device": str(device),
+        "base_model": "vision",
+        "adapter_name": args.adapter_name,
+        "passed_gate": passed_gate,
+        "before": before_metrics,
+        "after": after_metrics,
+        "recommended_min_confidence": rec_min_conf,
+        "artifact_path": os.path.abspath(artifact_path),
+        "config_path": os.path.abspath(config_path),
+        "reloaded": reloaded,
+        "elapsed_sec": elapsed_sec,
+        "peak_vram_mb": peak_vram_mb,
+    }
+    if calib_result is not None:
+        done_event["temperature"] = calib_result["temperature"]
+        done_event["temperature_by_options"] = calib_result["temperature_by_options"]
+        if calib_result["lang_temperatures"]:
+            done_event["lang_temperatures"] = calib_result["lang_temperatures"]
+    if train_loss_start is not None:
+        done_event["train_loss_start"] = round(train_loss_start, 6)
+    if train_loss_end is not None:
+        done_event["train_loss_end"] = round(train_loss_end, 6)
+    if reload_error is not None:
+        done_event["reload_error"] = reload_error
+
+    emit(done_event)
+    return 0
 
 
 def save_adapter_artifacts(
@@ -1414,11 +2004,16 @@ def run_worker(args: argparse.Namespace, emit: Callable[[Dict[str, Any]], None])
         }
     )
 
-    # 2. Resolve device and load base checkpoint.
+    # 2. Resolve device and load base checkpoint (auto-detect Vision VLM vs Text ModernBERT/mmBERT).
     device = select_device(args.device)
     if device.type == "cuda":
         torch.cuda.set_device(device)
         torch.cuda.reset_peak_memory_stats(device)
+
+    if os.path.isdir(args.base_model_dir) and os.path.isfile(
+        os.path.join(args.base_model_dir, "vlm_agent_config.json")
+    ):
+        return run_vision_worker(args, emit, train_rows, val_rows, device, t0)
 
     resolved_base_dir = resolve_checkpoint_dir(args.base_model_dir)
     base_model_name = os.path.basename(os.path.normpath(resolved_base_dir))

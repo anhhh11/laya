@@ -7,11 +7,13 @@
 //! - Shared `VisionBackend` trait & `VisionModelRunner` emitting the exact `/v1/systemone` wire schema.
 
 use crate::answers::{PredictOptions, decode_question_answer};
-use crate::config::{clamp_temperature, temp_bucket};
+use crate::config::{LangTemperatureEntry, clamp_temperature, temp_bucket};
 use crate::error::{LayaError, Result};
+use crate::lora::{LoraConfigJson, LoraLinearDelta};
 use crate::sequence::{PythonJson, Question, QuestionSet, QuestionType};
 use crate::weights::{
-    ActHeadWeights, DecisionHeadLayerWeights, SafeTensorsArchive, ScorerWeights,
+    ActHeadWeights, DecisionHeadLayerWeights, RawTensorWrite, SafeTensorsArchive, ScorerWeights,
+    TensorDtype, write_safetensors_bytes,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -1116,6 +1118,517 @@ impl VisionWeights {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Calibrated Vision Adapters (Calibration-Only Sidecar & Multi-LoRA for SmolVLM-201M)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct VisionSiglipLoraDeltas {
+    pub q_proj: Option<LoraLinearDelta>,
+    pub k_proj: Option<LoraLinearDelta>,
+    pub v_proj: Option<LoraLinearDelta>,
+    pub out_proj: Option<LoraLinearDelta>,
+    pub fc1: Option<LoraLinearDelta>,
+    pub fc2: Option<LoraLinearDelta>,
+}
+
+impl VisionSiglipLoraDeltas {
+    pub fn is_empty(&self) -> bool {
+        self.q_proj.is_none()
+            && self.k_proj.is_none()
+            && self.v_proj.is_none()
+            && self.out_proj.is_none()
+            && self.fc1.is_none()
+            && self.fc2.is_none()
+    }
+
+    pub fn memory_bytes(&self) -> u64 {
+        [
+            &self.q_proj,
+            &self.k_proj,
+            &self.v_proj,
+            &self.out_proj,
+            &self.fc1,
+            &self.fc2,
+        ]
+        .into_iter()
+        .map(|o| o.as_ref().map_or(0, LoraLinearDelta::memory_bytes))
+        .sum()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VisionLlamaLoraDeltas {
+    pub q_proj: Option<LoraLinearDelta>,
+    pub k_proj: Option<LoraLinearDelta>,
+    pub v_proj: Option<LoraLinearDelta>,
+    pub o_proj: Option<LoraLinearDelta>,
+    pub gate_proj: Option<LoraLinearDelta>,
+    pub up_proj: Option<LoraLinearDelta>,
+    pub down_proj: Option<LoraLinearDelta>,
+}
+
+impl VisionLlamaLoraDeltas {
+    pub fn is_empty(&self) -> bool {
+        self.q_proj.is_none()
+            && self.k_proj.is_none()
+            && self.v_proj.is_none()
+            && self.o_proj.is_none()
+            && self.gate_proj.is_none()
+            && self.up_proj.is_none()
+            && self.down_proj.is_none()
+    }
+
+    pub fn memory_bytes(&self) -> u64 {
+        [
+            &self.q_proj,
+            &self.k_proj,
+            &self.v_proj,
+            &self.o_proj,
+            &self.gate_proj,
+            &self.up_proj,
+            &self.down_proj,
+        ]
+        .into_iter()
+        .map(|o| o.as_ref().map_or(0, LoraLinearDelta::memory_bytes))
+        .sum()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VisionAdapter {
+    pub name: String,
+    pub version: u64,
+    pub rank: usize,
+    pub alpha: f32,
+    pub base_model: Option<String>,
+    pub vision_layers: Vec<VisionSiglipLoraDeltas>,
+    pub connector: Option<LoraLinearDelta>,
+    pub text_layers: Vec<VisionLlamaLoraDeltas>,
+    pub temperature_override: Option<[f64; 3]>,
+    pub temperature_by_options_override: Option<HashMap<String, f64>>,
+    pub lang_temperatures_override: HashMap<String, LangTemperatureEntry>,
+}
+
+fn parse_vision_adapter_cfg(
+    cfg_json: Option<&str>,
+) -> Result<(
+    Option<usize>,
+    Option<f32>,
+    Option<String>,
+    Option<[f64; 3]>,
+    Option<HashMap<String, f64>>,
+    HashMap<String, LangTemperatureEntry>,
+)> {
+    let Some(raw) = cfg_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, None, None, None, None, HashMap::new()));
+    };
+    let cfg: LoraConfigJson = serde_json::from_str(raw)
+        .map_err(|e| LayaError::Adapter(format!("invalid vision adapter_config.json: {e}")))?;
+    let temp_ov = cfg.temperature.map(|arr| {
+        [
+            clamp_temperature(arr[0]),
+            clamp_temperature(arr[1]),
+            clamp_temperature(arr[2]),
+        ]
+    });
+    let tbo_ov = cfg.temperature_by_options.map(|m| {
+        m.into_iter()
+            .map(|(k, v)| (k, clamp_temperature(v)))
+            .collect()
+    });
+    let mut lang_ov = HashMap::new();
+    if let Some(lm) = cfg.lang_temperatures {
+        for (lang, entry) in lm {
+            let norm_lang = lang.trim().to_ascii_lowercase();
+            if norm_lang.is_empty() {
+                continue;
+            }
+            let lt = LangTemperatureEntry {
+                temperature: entry.temperature.map(|arr| {
+                    [
+                        clamp_temperature(arr[0]),
+                        clamp_temperature(arr[1]),
+                        clamp_temperature(arr[2]),
+                    ]
+                }),
+                temperature_by_options: entry
+                    .temperature_by_options
+                    .into_iter()
+                    .map(|(k, v)| (k, clamp_temperature(v)))
+                    .collect(),
+            };
+            lang_ov.insert(norm_lang, lt);
+        }
+    }
+    Ok((
+        cfg.r,
+        cfg.lora_alpha,
+        cfg.base_model_name_or_path,
+        temp_ov,
+        tbo_ov,
+        lang_ov,
+    ))
+}
+
+impl VisionAdapter {
+    #[inline]
+    pub fn is_calibration_only(&self) -> bool {
+        self.connector.is_none()
+            && self.vision_layers.iter().all(VisionSiglipLoraDeltas::is_empty)
+            && self.text_layers.iter().all(VisionLlamaLoraDeltas::is_empty)
+    }
+
+    #[inline]
+    pub fn has_vision_tower_deltas(&self) -> bool {
+        self.connector.is_some()
+            || self
+                .vision_layers
+                .iter()
+                .any(|ly| !ly.is_empty())
+    }
+
+    pub fn memory_bytes(&self) -> u64 {
+        let v: u64 = self
+            .vision_layers
+            .iter()
+            .map(VisionSiglipLoraDeltas::memory_bytes)
+            .sum();
+        let c = self
+            .connector
+            .as_ref()
+            .map_or(0, LoraLinearDelta::memory_bytes);
+        let t: u64 = self
+            .text_layers
+            .iter()
+            .map(VisionLlamaLoraDeltas::memory_bytes)
+            .sum();
+        v + c + t
+    }
+
+    /// Resolve per-adapter temperature override with upstream priority:
+    /// `lang_temperatures[lang].temperature_by_options[bucket]` -> `lang_temperatures[lang].temperature[qtype]`
+    /// -> `temperature_by_options[bucket]` -> `temperature[qtype]`.
+    pub fn resolve_temperature(
+        &self,
+        qtype: QuestionType,
+        option_count: usize,
+        lang: Option<&str>,
+    ) -> Option<f64> {
+        let bucket = temp_bucket(qtype, option_count);
+        if let Some(l) = lang {
+            let code = l.trim().to_ascii_lowercase();
+            let primary = code.split(['-', '_', '.']).next().unwrap_or("");
+            for cand in [code.as_str(), primary] {
+                if cand.is_empty() {
+                    continue;
+                }
+                if let Some(lt) = self.lang_temperatures_override.get(cand) {
+                    if let Some(&t) = lt.temperature_by_options.get(&bucket) {
+                        return Some(t);
+                    }
+                    if let Some(arr) = lt.temperature {
+                        return Some(arr[qtype as usize]);
+                    }
+                }
+            }
+        }
+        if let Some(ref map) = self.temperature_by_options_override
+            && let Some(&t) = map.get(&bucket)
+        {
+            return Some(t);
+        }
+        self.temperature_override.map(|arr| arr[qtype as usize])
+    }
+
+    /// Load a standalone calibration-only vision adapter from an `adapter_config.json` string.
+    pub fn from_config_only(
+        name: impl Into<String>,
+        cfg_json: &str,
+        version: u64,
+    ) -> Result<Self> {
+        let (r_opt, alpha_opt, base_model, temp_ov, tbo_ov, lang_ov) =
+            parse_vision_adapter_cfg(Some(cfg_json))?;
+        Ok(Self {
+            name: name.into(),
+            version,
+            rank: r_opt.unwrap_or(0),
+            alpha: alpha_opt.unwrap_or(0.0),
+            base_model,
+            vision_layers: Vec::new(),
+            connector: None,
+            text_layers: Vec::new(),
+            temperature_override: temp_ov,
+            temperature_by_options_override: tbo_ov,
+            lang_temperatures_override: lang_ov,
+        })
+    }
+
+    /// Load a vision LoRA + calibration adapter from raw SafeTensors bytes + optional JSON config.
+    pub fn from_bytes(
+        name: impl Into<String>,
+        safetensors_bytes: Vec<u8>,
+        cfg_json: Option<&str>,
+        version: u64,
+    ) -> Result<Self> {
+        let archive = SafeTensorsArchive::from_bytes(safetensors_bytes)?;
+        let meta_cfg = archive.metadata().get("adapter_config").map(String::as_str);
+        let eff_cfg = cfg_json.or(meta_cfg);
+        let (mut r_opt, mut alpha_opt, base_model, temp_ov, tbo_ov, lang_ov) =
+            parse_vision_adapter_cfg(eff_cfg)?;
+
+        if r_opt.is_none()
+            && let Some(s) = archive.metadata().get("r").or_else(|| archive.metadata().get("lora_r"))
+        {
+            r_opt = s.parse::<usize>().ok();
+        }
+        if alpha_opt.is_none()
+            && let Some(s) = archive
+                .metadata()
+                .get("lora_alpha")
+                .or_else(|| archive.metadata().get("alpha"))
+        {
+            alpha_opt = s.parse::<f32>().ok();
+        }
+
+        // Collect all `*.lora_A*.weight` / `*.lora_B*.weight` pairs
+        let mut pairs: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+        for tname in archive.tensor_names() {
+            let norm = tname
+                .strip_prefix("base_model.model.")
+                .unwrap_or(tname);
+            if let Some((prefix, _)) = norm.split_once(".lora_A.") {
+                pairs.entry(prefix.to_string()).or_default().0 = Some(tname.to_string());
+            } else if let Some((prefix, _)) = norm.split_once(".lora_B.") {
+                pairs.entry(prefix.to_string()).or_default().1 = Some(tname.to_string());
+            }
+        }
+
+        let mut inferred_rank = r_opt.unwrap_or(0);
+        let mut vision_layers: Vec<VisionSiglipLoraDeltas> = Vec::new();
+        let mut text_layers: Vec<VisionLlamaLoraDeltas> = Vec::new();
+        let mut connector: Option<LoraLinearDelta> = None;
+
+        for (prefix, (a_opt, b_opt)) in pairs {
+            let (Some(a_name), Some(b_name)) = (a_opt, b_opt) else {
+                return Err(LayaError::Adapter(format!(
+                    "vision LoRA target '{prefix}' is missing lora_A or lora_B"
+                )));
+            };
+            let a_info = archive.info(&a_name)?;
+            let b_info = archive.info(&b_name)?;
+            if a_info.shape.len() != 2 || b_info.shape.len() != 2 {
+                return Err(LayaError::Adapter(format!(
+                    "vision LoRA tensors for '{prefix}' must be 2D"
+                )));
+            }
+            let rank = a_info.shape[0];
+            let in_features = a_info.shape[1];
+            let out_features = b_info.shape[0];
+            if b_info.shape[1] != rank {
+                return Err(LayaError::Adapter(format!(
+                    "vision LoRA rank mismatch on '{prefix}': A={:?}, B={:?}",
+                    a_info.shape, b_info.shape
+                )));
+            }
+            if inferred_rank == 0 {
+                inferred_rank = rank;
+            }
+            let eff_alpha = alpha_opt.unwrap_or(rank as f32);
+            let delta = LoraLinearDelta {
+                rank,
+                in_features,
+                out_features,
+                scale: if rank > 0 { eff_alpha / (rank as f32) } else { 0.0 },
+                lora_a: archive.read_f32(&a_name)?,
+                lora_b: archive.read_f32(&b_name)?,
+            };
+
+            let clean = prefix.strip_prefix("encoder.").unwrap_or(&prefix);
+            if let Some(rest) = clean.strip_prefix("text_model.layers.") {
+                let mut parts = rest.splitn(2, '.');
+                let idx = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        LayaError::Adapter(format!("bad text_model layer index in '{prefix}'"))
+                    })?;
+                let target = parts.next().unwrap_or("");
+                if text_layers.len() <= idx {
+                    text_layers.resize_with(idx + 1, VisionLlamaLoraDeltas::default);
+                }
+                match target {
+                    "self_attn.q_proj" => text_layers[idx].q_proj = Some(delta),
+                    "self_attn.k_proj" => text_layers[idx].k_proj = Some(delta),
+                    "self_attn.v_proj" => text_layers[idx].v_proj = Some(delta),
+                    "self_attn.o_proj" => text_layers[idx].o_proj = Some(delta),
+                    "mlp.gate_proj" => text_layers[idx].gate_proj = Some(delta),
+                    "mlp.up_proj" => text_layers[idx].up_proj = Some(delta),
+                    "mlp.down_proj" => text_layers[idx].down_proj = Some(delta),
+                    other => {
+                        return Err(LayaError::Adapter(format!(
+                            "unsupported SmolLM2 LoRA target '{other}' in '{prefix}'"
+                        )));
+                    }
+                }
+            } else if let Some(rest) = clean.strip_prefix("vision_model.encoder.layers.") {
+                let mut parts = rest.splitn(2, '.');
+                let idx = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        LayaError::Adapter(format!("bad vision_model layer index in '{prefix}'"))
+                    })?;
+                let target = parts.next().unwrap_or("");
+                if vision_layers.len() <= idx {
+                    vision_layers.resize_with(idx + 1, VisionSiglipLoraDeltas::default);
+                }
+                match target {
+                    "self_attn.q_proj" => vision_layers[idx].q_proj = Some(delta),
+                    "self_attn.k_proj" => vision_layers[idx].k_proj = Some(delta),
+                    "self_attn.v_proj" => vision_layers[idx].v_proj = Some(delta),
+                    "self_attn.out_proj" => vision_layers[idx].out_proj = Some(delta),
+                    "mlp.fc1" => vision_layers[idx].fc1 = Some(delta),
+                    "mlp.fc2" => vision_layers[idx].fc2 = Some(delta),
+                    other => {
+                        return Err(LayaError::Adapter(format!(
+                            "unsupported SigLIP LoRA target '{other}' in '{prefix}'"
+                        )));
+                    }
+                }
+            } else if clean == "connector.modality_projection.proj" {
+                connector = Some(delta);
+            } else {
+                return Err(LayaError::Adapter(format!(
+                    "unrecognized vision LoRA module key '{prefix}'"
+                )));
+            }
+        }
+
+        Ok(Self {
+            name: name.into(),
+            version,
+            rank: inferred_rank,
+            alpha: alpha_opt.unwrap_or(inferred_rank as f32),
+            base_model,
+            vision_layers,
+            connector,
+            text_layers,
+            temperature_override: temp_ov,
+            temperature_by_options_override: tbo_ov,
+            lang_temperatures_override: lang_ov,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_path(name: impl Into<String>, path: &Path, version: u64) -> Result<Self> {
+        let name = name.into();
+        if path.is_dir() {
+            let st_path = if path.join("adapter_model.safetensors").is_file() {
+                path.join("adapter_model.safetensors")
+            } else {
+                path.join("lora.safetensors")
+            };
+            let cfg_path = path.join("adapter_config.json");
+            let cfg_txt = if cfg_path.is_file() {
+                Some(std::fs::read_to_string(&cfg_path)?)
+            } else {
+                None
+            };
+            if st_path.is_file() {
+                let bytes = std::fs::read(&st_path)?;
+                return Self::from_bytes(name, bytes, cfg_txt.as_deref(), version);
+            }
+            if let Some(txt) = cfg_txt {
+                return Self::from_config_only(name, &txt, version);
+            }
+            return Err(LayaError::Adapter(format!(
+                "no adapter_model.safetensors or adapter_config.json in {}",
+                path.display()
+            )));
+        }
+        if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            let txt = std::fs::read_to_string(path)?;
+            return Self::from_config_only(name, &txt, version);
+        }
+        let bytes = std::fs::read(path)?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&name);
+        let sibling_cfg = path
+            .parent()
+            .map(|p| p.join(format!("{stem}.adapter_config.json")))
+            .filter(|p| p.is_file());
+        let cfg_txt = match sibling_cfg {
+            Some(p) => Some(std::fs::read_to_string(p)?),
+            None => None,
+        };
+        Self::from_bytes(name, bytes, cfg_txt.as_deref(), version)
+    }
+
+    /// Build synthetic SafeTensors Vision LoRA bytes targeting SmolLM2 `q_proj`/`v_proj`/`o_proj`/`gate_proj`/`down_proj`
+    /// (and optionally SigLIP `q_proj` + `connector`) for cross-backend parity tests.
+    pub fn build_synthetic_safetensors(
+        dt: usize,
+        kv_d: usize,
+        it: usize,
+        num_text_layers: usize,
+        rank: usize,
+        alpha: f32,
+        scale_val: f32,
+        include_vision_tower: Option<(usize, usize, usize)>, // (dv, conn_in, num_vision_layers)
+    ) -> Result<Vec<u8>> {
+        let mut blobs: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push_pair = |prefix: &str, out_d: usize, in_d: usize, seed: f32| {
+            let mut a_bytes = Vec::with_capacity(rank * in_d * 4);
+            for i in 0..(rank * in_d) {
+                let v = (((i as f32) * 0.031 + seed).sin()) * scale_val;
+                a_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut b_bytes = Vec::with_capacity(out_d * rank * 4);
+            for i in 0..(out_d * rank) {
+                let v = (((i as f32) * 0.047 + seed * 1.3).cos()) * scale_val;
+                b_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            blobs.push((format!("{prefix}.lora_A.weight"), vec![rank, in_d], a_bytes));
+            blobs.push((format!("{prefix}.lora_B.weight"), vec![out_d, rank], b_bytes));
+        };
+
+        for i in 0..num_text_layers {
+            let p = format!("encoder.text_model.layers.{i}");
+            let s = (i as f32 + 1.0) * 0.17;
+            push_pair(&format!("{p}.self_attn.q_proj"), dt, dt, s);
+            push_pair(&format!("{p}.self_attn.v_proj"), kv_d, dt, s + 0.3);
+            push_pair(&format!("{p}.self_attn.o_proj"), dt, dt, s + 0.6);
+            push_pair(&format!("{p}.mlp.gate_proj"), it, dt, s + 0.9);
+            push_pair(&format!("{p}.mlp.down_proj"), dt, it, s + 1.2);
+        }
+
+        if let Some((dv, conn_in, n_vl)) = include_vision_tower {
+            for i in 0..n_vl {
+                let p = format!("encoder.vision_model.encoder.layers.{i}");
+                push_pair(&format!("{p}.self_attn.q_proj"), dv, dv, 2.0 + i as f32 * 0.11);
+            }
+            push_pair("encoder.connector.modality_projection.proj", dt, conn_in, 5.5);
+        }
+
+        let writes: Vec<RawTensorWrite<'_>> = blobs
+            .iter()
+            .map(|(n, sh, data)| RawTensorWrite {
+                name: n.clone(),
+                dtype: TensorDtype::F32,
+                shape: sh.clone(),
+                data: data.as_slice(),
+            })
+            .collect();
+        let mut meta = HashMap::new();
+        meta.insert("r".to_string(), rank.to_string());
+        meta.insert("lora_alpha".to_string(), format!("{alpha}"));
+        write_safetensors_bytes(&writes, Some(&meta))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // VisionBackend Trait & High-Level VisionModelRunner
 // ---------------------------------------------------------------------------------------------
 
@@ -1144,6 +1657,8 @@ pub struct VisionForwardBatch {
     pub option_spans: Vec<(usize, usize)>,
     /// `[batch_size]`
     pub qtypes: Vec<u8>,
+    /// Optional Vision LoRA adapter (omitted for base or calibration-only adapters -> zero overhead).
+    pub adapter: Option<Arc<VisionAdapter>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1190,13 +1705,14 @@ impl VisionModelRunner {
         }
     }
 
-    pub fn predict_single(
+    pub fn predict_raw_logits(
         &self,
         images: &[RgbImage],
         state_text: &str,
         questions_val: &Value,
+        adapter: Option<Arc<VisionAdapter>>,
         opts: &PredictOptions,
-    ) -> Result<Value> {
+    ) -> Result<(QuestionSet, VisionForwardOutput)> {
         let qset = QuestionSet::from_json(questions_val)?;
         let n_images = images.len();
         let max_len = opts.max_len.unwrap_or(self.cfg.max_len);
@@ -1224,8 +1740,7 @@ impl VisionModelRunner {
         };
 
         let mut seqs = Vec::with_capacity(qset.items.len());
-        let mut q_order: Vec<(&str, &Question)> = Vec::with_capacity(qset.items.len());
-        for (qid, q) in &qset.items {
+        for (_, q) in &qset.items {
             let seq = build_vlm_sequence(
                 &self.tokenizer,
                 &prefix_ids,
@@ -1235,7 +1750,6 @@ impl VisionModelRunner {
                 head_max_len,
             )?;
             seqs.push(seq);
-            q_order.push((qid.as_str(), q));
         }
 
         let bsz = seqs.len();
@@ -1259,6 +1773,9 @@ impl VisionModelRunner {
             qtypes.push(s.qtype as u8);
         }
 
+        // Skip backend LoRA path entirely (`0.00 ms` overhead) for calibration-only adapters!
+        let active_lora = adapter.filter(|a| !a.is_calibration_only());
+
         let batch = VisionForwardBatch {
             image_patches,
             raw_images,
@@ -1273,12 +1790,48 @@ impl VisionModelRunner {
             marker_mask,
             option_spans,
             qtypes,
+            adapter: active_lora,
         };
 
         let out = self.backend.forward(&batch)?;
+        Ok((qset, out))
+    }
+
+    pub fn predict_single(
+        &self,
+        images: &[RgbImage],
+        state_text: &str,
+        questions_val: &Value,
+        opts: &PredictOptions,
+    ) -> Result<Value> {
+        self.predict_single_with_adapter(images, state_text, questions_val, None, opts)
+    }
+
+    pub fn predict_single_with_adapter(
+        &self,
+        images: &[RgbImage],
+        state_text: &str,
+        questions_val: &Value,
+        adapter: Option<Arc<VisionAdapter>>,
+        opts: &PredictOptions,
+    ) -> Result<Value> {
+        let (qset, out) = self.predict_raw_logits(
+            images,
+            state_text,
+            questions_val,
+            adapter.clone(),
+            opts,
+        )?;
+        let n_images = images.len();
+        let bsz = qset.items.len();
         let mut answers = Map::with_capacity(bsz);
-        for (row, (qid, q)) in q_order.iter().enumerate() {
-            let temp = self.cfg.temperature_for(q.question_type(), q.option_count());
+        for (row, (qid, q)) in qset.items.iter().enumerate() {
+            let temp = adapter
+                .as_ref()
+                .and_then(|ad| {
+                    ad.resolve_temperature(q.question_type(), q.option_count(), opts.lang.as_deref())
+                })
+                .unwrap_or_else(|| self.cfg.temperature_for(q.question_type(), q.option_count()));
             let lg = &out.logits[row * out.max_k..(row + 1) * out.max_k];
             let act_p = out.act_probs[row * 2];
             let ans = decode_question_answer(
@@ -1289,16 +1842,26 @@ impl VisionModelRunner {
                 opts.min_confidence.as_ref(),
                 opts.jev_strict,
             );
-            answers.insert((*qid).to_string(), ans);
+            answers.insert(qid.clone(), ans);
         }
 
-        Ok(json!({
+        let model_label = match adapter.as_ref() {
+            Some(ad) => format!("vision:{}", ad.name),
+            None => "vision".to_string(),
+        };
+        let mut obj = json!({
             "answers": Value::Object(answers),
-            "model": "vision",
+            "model": model_label,
             "backend": self.backend.backend_name(),
             "device": self.backend.device_label(),
             "dtype": self.backend.dtype_label(),
             "n_images": n_images,
-        }))
+        });
+        if let Some(ad) = adapter.as_ref()
+            && let Some(m) = obj.as_object_mut()
+        {
+            m.insert("adapter".into(), json!(ad.name));
+        }
+        Ok(obj)
     }
 }

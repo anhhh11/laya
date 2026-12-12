@@ -8,21 +8,26 @@
 //! `/v1/admin/models/{load,unload}` support with zero-leak VRAM release on unload.
 
 use laya_core::vision::{
-    DEFAULT_VISION_MAX_BYTES, ImageRef, RgbImage, VisionBackend, VisionModelRunner,
+    DEFAULT_VISION_MAX_BYTES, ImageRef, RgbImage, VisionAdapter, VisionBackend, VisionModelRunner,
     VisionTokenizer, VisionWeights, decode_image_bytes, decode_image_inline, extract_vision_refs,
 };
-use laya_core::{LayaError, MinConfidenceSpec, PredictOptions, QuantFormat, Result};
+use laya_core::{
+    LayaError, MinConfidenceSpec, PredictOptions, QuantFormat, Result, split_model_and_adapter,
+};
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 const VISION_URL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct NativeVisionConfig {
     pub model_dir: PathBuf,
+    pub loras_dir: Option<PathBuf>,
     pub device: String,
     pub quant: String,
     pub threads: Option<usize>,
@@ -36,16 +41,138 @@ struct LoadedVision {
     last_used: Instant,
 }
 
+struct LoadedVisionAdapter {
+    adapter: Arc<VisionAdapter>,
+    path: PathBuf,
+}
+
 pub struct NativeVisionManager {
     cfg: NativeVisionConfig,
     loaded: Mutex<Option<LoadedVision>>,
+    discovered_adapters: Mutex<HashMap<String, PathBuf>>,
+    loaded_adapters: RwLock<HashMap<String, LoadedVisionAdapter>>,
+    adapter_load_lock: Mutex<()>,
+    next_adapter_version: AtomicU64,
+}
+
+pub fn is_vision_base_alias(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "vision" || lower == "laya-vision" || lower.starts_with("smolvlm")
+}
+
+/// Parse an optional wire `model` specification for a vision adapter suffix (`vision:<adapter>`).
+pub fn parse_vision_adapter_name(model_spec: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = model_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let (base_opt, ad_opt) = split_model_and_adapter(raw);
+    if !base_opt.is_some_and(is_vision_base_alias) {
+        return Ok(None);
+    }
+    let Some(ad) = ad_opt else {
+        return Ok(None);
+    };
+    if !is_safe_adapter_id(ad) {
+        return Err(LayaError::Adapter(format!(
+            "invalid vision adapter name '{ad}'; expected ASCII letters, digits, '-', '_', '.'"
+        )));
+    }
+    Ok(Some(ad.to_string()))
+}
+
+fn is_safe_adapter_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn config_declares_vision_base(cfg_path: &Path) -> bool {
+    let Ok(txt) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+        return false;
+    };
+    val.get("base_model_name_or_path")
+        .and_then(Value::as_str)
+        .is_some_and(is_vision_base_alias)
+}
+
+fn scan_vision_dir(dir: &Path, require_vision_tag: bool, out: &mut HashMap<String, PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let has_files = p.join("adapter_model.safetensors").is_file()
+                || p.join("lora.safetensors").is_file()
+                || p.join("adapter_config.json").is_file();
+            if !has_files {
+                continue;
+            }
+            if require_vision_tag && !config_declares_vision_base(&p.join("adapter_config.json")) {
+                continue;
+            }
+            if let Some(stem) = p.file_name().and_then(|s| s.to_str())
+                && is_safe_adapter_id(stem)
+            {
+                out.insert(stem.to_string(), p);
+            }
+        } else if p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && is_safe_adapter_id(stem)
+        {
+            if require_vision_tag {
+                let sib = dir.join(format!("{stem}.adapter_config.json"));
+                if !config_declares_vision_base(&sib) {
+                    continue;
+                }
+            }
+            out.insert(stem.to_string(), p);
+        } else if let Some(fname) = p.file_name().and_then(|s| s.to_str())
+            && let Some(stem) = fname.strip_suffix(".adapter_config.json")
+            && is_safe_adapter_id(stem)
+        {
+            if require_vision_tag && !config_declares_vision_base(&p) {
+                continue;
+            }
+            out.entry(stem.to_string()).or_insert(p);
+        }
+    }
+}
+
+pub fn discover_vision_adapters(loras_dir: Option<&Path>) -> HashMap<String, PathBuf> {
+    let mut out = HashMap::new();
+    let Some(root) = loras_dir else {
+        return out;
+    };
+    if !root.is_dir() {
+        return out;
+    }
+    // 1. Top-level adapters whose config declares `base_model_name_or_path == "vision"`
+    scan_vision_dir(root, true, &mut out);
+    // 2. Dedicated `<loras_dir>/vision/` namespace (highest precedence)
+    let vdir = root.join("vision");
+    if vdir.is_dir() {
+        scan_vision_dir(&vdir, false, &mut out);
+    }
+    out
 }
 
 impl NativeVisionManager {
     pub fn new(cfg: NativeVisionConfig) -> Arc<Self> {
+        let disc = discover_vision_adapters(cfg.loras_dir.as_deref());
         Arc::new(Self {
             cfg,
             loaded: Mutex::new(None),
+            discovered_adapters: Mutex::new(disc),
+            loaded_adapters: RwLock::new(HashMap::new()),
+            adapter_load_lock: Mutex::new(()),
+            next_adapter_version: AtomicU64::new(1),
         })
     }
 
@@ -53,8 +180,112 @@ impl NativeVisionManager {
         &self.cfg.model_dir
     }
 
+    pub fn loras_dir(&self) -> Option<&Path> {
+        self.cfg.loras_dir.as_deref()
+    }
+
     pub async fn is_loaded(&self) -> bool {
         self.loaded.lock().await.is_some()
+    }
+
+    async fn refresh_vision_adapters_locked(&self) {
+        let fresh = discover_vision_adapters(self.cfg.loras_dir.as_deref());
+        let mut disc = self.discovered_adapters.lock().await;
+        disc.retain(|_, p| p.exists());
+        for (k, v) in fresh {
+            disc.insert(k, v);
+        }
+    }
+
+    pub async fn ensure_adapter_loaded(
+        &self,
+        adapter_name: &str,
+        explicit_path: Option<&Path>,
+        force_reload: bool,
+    ) -> Result<Arc<VisionAdapter>> {
+        let clean = adapter_name.trim();
+        if !is_safe_adapter_id(clean) {
+            return Err(LayaError::Adapter(format!(
+                "invalid vision adapter name '{adapter_name}'"
+            )));
+        }
+        if !force_reload
+            && explicit_path.is_none()
+            && let Some(cur) = self.loaded_adapters.read().await.get(clean)
+        {
+            return Ok(Arc::clone(&cur.adapter));
+        }
+
+        let _load_guard = self.adapter_load_lock.lock().await;
+        if !force_reload
+            && explicit_path.is_none()
+            && let Some(cur) = self.loaded_adapters.read().await.get(clean)
+        {
+            return Ok(Arc::clone(&cur.adapter));
+        }
+
+        let resolved_path = if let Some(p) = explicit_path {
+            if !p.exists() {
+                return Err(LayaError::Adapter(format!(
+                    "vision adapter path '{}' does not exist",
+                    p.display()
+                )));
+            }
+            p.to_path_buf()
+        } else {
+            self.refresh_vision_adapters_locked().await;
+            let disc = self.discovered_adapters.lock().await;
+            disc.get(clean).cloned().ok_or_else(|| {
+                LayaError::Adapter(format!(
+                    "vision adapter 'vision:{clean}' not found (checked {:?})",
+                    self.cfg.loras_dir.as_ref().map(|d| d.join("vision"))
+                ))
+            })?
+        };
+
+        let ver = self.next_adapter_version.fetch_add(1, Ordering::Relaxed);
+        let name_owned = clean.to_string();
+        let path_for_io = resolved_path.clone();
+        let adapter = tokio::task::spawn_blocking(move || {
+            VisionAdapter::from_path(name_owned, &path_for_io, ver)
+        })
+        .await
+        .map_err(|e| LayaError::Backend(format!("vision adapter loader panicked: {e}")))??;
+
+        let arc = Arc::new(adapter);
+        self.discovered_adapters
+            .lock()
+            .await
+            .insert(clean.to_string(), resolved_path.clone());
+        self.loaded_adapters.write().await.insert(
+            clean.to_string(),
+            LoadedVisionAdapter {
+                adapter: Arc::clone(&arc),
+                path: resolved_path,
+            },
+        );
+        Ok(arc)
+    }
+
+    pub async fn unload_adapter(&self, adapter_name: &str) -> bool {
+        let clean = adapter_name.trim();
+        self.loaded_adapters.write().await.remove(clean).is_some()
+    }
+
+    pub async fn reload_all_adapters(&self) -> Result<Vec<String>> {
+        let names: Vec<String> = self
+            .loaded_adapters
+            .read()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        let mut reloaded = Vec::new();
+        for name in names {
+            self.ensure_adapter_loaded(&name, None, true).await?;
+            reloaded.push(format!("vision:{name}"));
+        }
+        Ok(reloaded)
     }
 
     /// Ensure the native vision runner is loaded (reloading only if an explicit `device` or `quant`
@@ -117,12 +348,22 @@ impl NativeVisionManager {
     }
 
     pub async fn health_json(&self) -> Value {
+        let mut loaded_adapters: Vec<String> = self
+            .loaded_adapters
+            .read()
+            .await
+            .keys()
+            .map(|k| format!("vision:{k}"))
+            .collect();
+        loaded_adapters.sort();
+
         let guard = self.loaded.lock().await;
         if let Some(ref cur) = *guard {
             json!({
                 "status": "ok",
                 "mode": "native",
                 "loaded": ["vision"],
+                "loaded_adapters": loaded_adapters,
                 "backend": cur.runner.backend.backend_name(),
                 "device": cur.runner.backend.device_label(),
                 "dtype": cur.runner.backend.dtype_label(),
@@ -134,6 +375,7 @@ impl NativeVisionManager {
                 "status": "ok",
                 "mode": "native",
                 "loaded": [],
+                "loaded_adapters": loaded_adapters,
                 "device": self.cfg.device,
                 "quant": self.cfg.quant,
                 "model_path": self.cfg.model_dir.display().to_string(),
@@ -170,6 +412,44 @@ impl NativeVisionManager {
         }
     }
 
+    pub async fn admin_model_entries(&self) -> Vec<Value> {
+        let mut out = vec![self.admin_model_entry().await];
+        self.refresh_vision_adapters_locked().await;
+        let disc = self.discovered_adapters.lock().await.clone();
+        let loaded = self.loaded_adapters.read().await;
+
+        let mut all_names: BTreeSet<String> = disc.keys().cloned().collect();
+        for k in loaded.keys() {
+            all_names.insert(k.clone());
+        }
+        for name in all_names {
+            if let Some(la) = loaded.get(&name) {
+                let mb = ((la.adapter.memory_bytes() as f64) / (1024.0 * 1024.0) * 100.0).round()
+                    / 100.0;
+                out.push(json!({
+                    "name": format!("vision:{name}"),
+                    "kind": "vision_lora",
+                    "status": "loaded",
+                    "calibration_only": la.adapter.is_calibration_only(),
+                    "has_vision_tower_deltas": la.adapter.has_vision_tower_deltas(),
+                    "rank": la.adapter.rank,
+                    "version": la.adapter.version,
+                    "memory_mb": mb,
+                    "path": la.path.display().to_string(),
+                }));
+            } else if let Some(path) = disc.get(&name) {
+                out.push(json!({
+                    "name": format!("vision:{name}"),
+                    "kind": "vision_lora",
+                    "status": "discovered",
+                    "memory_mb": 0.0,
+                    "path": path.display().to_string(),
+                }));
+            }
+        }
+        out
+    }
+
     /// Execute a single multimodal `/v1/systemone` (or `/v1/vision/systemone`) request natively.
     pub async fn predict_systemone(&self, obj: &Map<String, Value>) -> Result<(Value, f64)> {
         let questions_val = obj
@@ -181,16 +461,28 @@ impl NativeVisionManager {
             })?;
 
         let opts = parse_vision_predict_options(obj, self.cfg.jev_strict)?;
+        let adapter_name = parse_vision_adapter_name(obj.get("model").and_then(Value::as_str))?;
+        let adapter = match adapter_name.as_deref() {
+            Some(name) => Some(self.ensure_adapter_loaded(name, None, false).await?),
+            None => None,
+        };
         let (refs, state_text) =
             extract_vision_refs(obj.get("state"), obj.get("image"), obj.get("images"))?;
 
         let runner = self.ensure_loaded(None, None).await?;
         let t0 = Instant::now();
         let jev_strict = opts.jev_strict;
+        let adapter_for_worker = adapter.clone();
 
         let mut payload = tokio::task::spawn_blocking(move || -> Result<Value> {
             let images = resolve_image_refs(&refs)?;
-            runner.predict_single(&images, &state_text, &questions_val, &opts)
+            runner.predict_single_with_adapter(
+                &images,
+                &state_text,
+                &questions_val,
+                adapter_for_worker,
+                &opts,
+            )
         })
         .await
         .map_err(|e| LayaError::Backend(format!("vision worker panicked: {e}")))??;
@@ -199,14 +491,21 @@ impl NativeVisionManager {
         if let Some(root) = payload.as_object_mut() {
             root.insert("infer_ms".into(), json!((infer_ms * 1000.0).round() / 1000.0));
             if !jev_strict {
-                root.insert(
-                    "routing".into(),
-                    json!({
-                        "model": "vision",
-                        "repo": "thaitea/laya-vision",
-                        "reason": "multimodal image input",
+                let mut rmap = Map::new();
+                rmap.insert("model".into(), json!("vision"));
+                rmap.insert("repo".into(), json!("thaitea/laya-vision"));
+                rmap.insert(
+                    "reason".into(),
+                    json!(if adapter_name.is_some() {
+                        "explicit vision adapter"
+                    } else {
+                        "multimodal image input"
                     }),
                 );
+                if let Some(ref ad) = adapter_name {
+                    rmap.insert("adapter".into(), json!(ad));
+                }
+                root.insert("routing".into(), Value::Object(rmap));
             }
         }
         Ok((payload, infer_ms))
@@ -235,6 +534,11 @@ impl NativeVisionManager {
             })?;
 
         let opts = parse_vision_predict_options(obj, self.cfg.jev_strict)?;
+        let adapter_name = parse_vision_adapter_name(obj.get("model").and_then(Value::as_str))?;
+        let adapter = match adapter_name.as_deref() {
+            Some(name) => Some(self.ensure_adapter_loaded(name, None, false).await?),
+            None => None,
+        };
         let top_image = obj.get("image");
         let top_images = obj.get("images");
 
@@ -252,23 +556,37 @@ impl NativeVisionManager {
         let runner = self.ensure_loaded(None, None).await?;
         let t0 = Instant::now();
         let jev_strict = opts.jev_strict;
+        let ad_name_worker = adapter_name.clone();
 
         let results = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
             let mut out = Vec::with_capacity(items.len());
             for (refs, state_text) in items {
                 let images = resolve_image_refs(&refs)?;
-                let mut res = runner.predict_single(&images, &state_text, &questions_val, &opts)?;
+                let mut res = runner.predict_single_with_adapter(
+                    &images,
+                    &state_text,
+                    &questions_val,
+                    adapter.clone(),
+                    &opts,
+                )?;
                 if !jev_strict
                     && let Some(root) = res.as_object_mut()
                 {
-                    root.insert(
-                        "routing".into(),
-                        json!({
-                            "model": "vision",
-                            "repo": "thaitea/laya-vision",
-                            "reason": "multimodal image input",
+                    let mut rmap = Map::new();
+                    rmap.insert("model".into(), json!("vision"));
+                    rmap.insert("repo".into(), json!("thaitea/laya-vision"));
+                    rmap.insert(
+                        "reason".into(),
+                        json!(if ad_name_worker.is_some() {
+                            "explicit vision adapter"
+                        } else {
+                            "multimodal image input"
                         }),
                     );
+                    if let Some(ref ad) = ad_name_worker {
+                        rmap.insert("adapter".into(), json!(ad));
+                    }
+                    root.insert("routing".into(), Value::Object(rmap));
                 }
                 out.push(res);
             }
@@ -302,6 +620,11 @@ impl NativeVisionManager {
         let questions_map = json!({ "step": question_val });
 
         let opts = parse_vision_predict_options(obj, self.cfg.jev_strict)?;
+        let adapter_name = parse_vision_adapter_name(obj.get("model").and_then(Value::as_str))?;
+        let adapter = match adapter_name.as_deref() {
+            Some(name) => Some(self.ensure_adapter_loaded(name, None, false).await?),
+            None => None,
+        };
         let (refs, state_text) =
             extract_vision_refs(obj.get("state"), obj.get("image"), obj.get("images"))?;
 
@@ -310,7 +633,7 @@ impl NativeVisionManager {
 
         let raw = tokio::task::spawn_blocking(move || -> Result<Value> {
             let images = resolve_image_refs(&refs)?;
-            runner.predict_single(&images, &state_text, &questions_map, &opts)
+            runner.predict_single_with_adapter(&images, &state_text, &questions_map, adapter, &opts)
         })
         .await
         .map_err(|e| LayaError::Backend(format!("vision step worker panicked: {e}")))??;
@@ -321,15 +644,24 @@ impl NativeVisionManager {
             .and_then(|a| a.get("step"))
             .cloned()
             .unwrap_or(Value::Null);
-        let payload = json!({
+        let model_label = match adapter_name {
+            Some(ref ad) => format!("vision:{ad}"),
+            None => "vision".to_string(),
+        };
+        let mut payload = json!({
             "answer": answer,
             "infer_ms": (infer_ms * 1000.0).round() / 1000.0,
-            "model": "vision",
+            "model": model_label,
             "backend": raw.get("backend").cloned().unwrap_or(json!("native-vision")),
             "device": raw.get("device").cloned().unwrap_or(Value::Null),
             "dtype": raw.get("dtype").cloned().unwrap_or(Value::Null),
             "n_images": raw.get("n_images").cloned().unwrap_or(json!(0)),
         });
+        if let Some(ref ad) = adapter_name
+            && let Some(map) = payload.as_object_mut()
+        {
+            map.insert("adapter".into(), json!(ad));
+        }
         Ok((payload, infer_ms))
     }
 }
@@ -372,10 +704,22 @@ fn parse_vision_predict_options(
         None | Some(Value::Null) => None,
         Some(v) => Some(MinConfidenceSpec::from_json(v)?),
     };
+    let lang = match obj.get("lang") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        Some(_) => {
+            return Err(LayaError::InvalidQuestion(
+                "'lang' must be a string if provided.".into(),
+            ));
+        }
+    };
     Ok(PredictOptions {
         max_len,
         head_max_len,
-        lang: None,
+        lang,
         min_confidence,
         jev_strict,
         route: None,
@@ -423,6 +767,34 @@ fn resolve_image_refs(refs: &[ImageRef]) -> Result<Vec<RgbImage>> {
             }
             ImageRef::Inline(s) => {
                 out.push(decode_image_inline(s)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve image references for server-side training/calibration jobs (allows local file paths on
+/// the training server in addition to HTTP(S) URLs and base64/data URIs).
+pub(crate) fn resolve_training_image_refs(refs: &[ImageRef]) -> Result<Vec<RgbImage>> {
+    let mut out = Vec::with_capacity(refs.len());
+    for r in refs {
+        match r {
+            ImageRef::Url(u) => {
+                let bytes = fetch_image_url_bytes(u)?;
+                out.push(decode_image_bytes(&bytes)?);
+            }
+            ImageRef::Inline(s) => {
+                let trimmed = s.trim();
+                if !trimmed.starts_with("data:")
+                    && trimmed.len() <= 4096
+                    && !trimmed.contains('\n')
+                    && Path::new(trimmed).is_file()
+                {
+                    let bytes = std::fs::read(trimmed)?;
+                    out.push(decode_image_bytes(&bytes)?);
+                } else {
+                    out.push(decode_image_inline(s)?);
+                }
             }
         }
     }
@@ -555,5 +927,70 @@ fn build_vision_backend(
         Err(LayaError::Unsupported(
             "No vision backend enabled in this build (enable `cuda` or `cpu` feature).".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_vision_adapter_name() {
+        assert_eq!(parse_vision_adapter_name(None).unwrap(), None);
+        assert_eq!(parse_vision_adapter_name(Some("vision")).unwrap(), None);
+        assert_eq!(
+            parse_vision_adapter_name(Some("multilingual:vi-support")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_vision_adapter_name(Some("vision:defect-qa")).unwrap(),
+            Some("defect-qa".to_string())
+        );
+        assert_eq!(
+            parse_vision_adapter_name(Some("laya-vision:v1_cal")).unwrap(),
+            Some("v1_cal".to_string())
+        );
+        assert!(parse_vision_adapter_name(Some("vision:../bad")).is_err());
+    }
+
+    #[test]
+    fn test_discover_vision_adapters_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "laya_vis_disc_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("vision")).unwrap();
+
+        // Text adapter at top-level -> must NOT be discovered as vision adapter
+        std::fs::write(
+            base.join("text-only.adapter_config.json"),
+            r#"{"base_model_name_or_path":"multilingual","temperature":[1.1,1.0,1.0]}"#,
+        )
+        .unwrap();
+        // Top-level vision-tagged adapter -> MUST be discovered
+        std::fs::write(
+            base.join("top-vis.adapter_config.json"),
+            r#"{"base_model_name_or_path":"vision","temperature":[1.4,1.2,1.1]}"#,
+        )
+        .unwrap();
+        // Dedicated vision/ subdirectory adapter -> MUST be discovered
+        std::fs::write(
+            base.join("vision/sub-vis.adapter_config.json"),
+            r#"{"base_model_name_or_path":"vision","temperature":[1.5,1.3,1.2]}"#,
+        )
+        .unwrap();
+
+        let vis = discover_vision_adapters(Some(&base));
+        assert!(vis.contains_key("top-vis"));
+        assert!(vis.contains_key("sub-vis"));
+        assert!(!vis.contains_key("text-only"));
+
+        let text = crate::manager::discover_loras(Some(&base), None);
+        assert!(text.contains_key("text-only"));
+        assert!(!text.contains_key("top-vis"));
+        assert!(!text.contains_key("sub-vis"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

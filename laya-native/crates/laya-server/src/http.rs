@@ -9,7 +9,7 @@ use crate::trainer::{
     TrainJobRequest, TrainingManager, build_dataset_template, build_prelabel_payload,
     parse_optional_min_conf, resolve_default_datasets_dir,
 };
-use crate::vision::{NativeVisionConfig, NativeVisionManager};
+use crate::vision::{NativeVisionConfig, NativeVisionManager, parse_vision_adapter_name};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
@@ -98,8 +98,8 @@ impl AppState {
     ) -> Arc<Self> {
         let cap = cfg.max_concurrent.clamp(1, 4096);
         let ds_dir = resolve_default_datasets_dir(cfg.datasets_dir.clone());
-        let trainer = TrainingManager::new(ds_dir, Arc::clone(&manager));
         let vision = cfg.vision_cfg.clone().map(NativeVisionManager::new);
+        let trainer = TrainingManager::new(ds_dir, Arc::clone(&manager), vision.clone());
         Arc::new(Self {
             manager,
             batcher,
@@ -549,6 +549,27 @@ async fn handle_route(State(state): State<Arc<AppState>>, req: Request) -> Respo
             );
         }
     };
+    if is_vision_payload(obj) {
+        let ad_opt = match parse_vision_adapter_name(explicit_model) {
+            Ok(a) => a,
+            Err(e) => return map_laya_error(e),
+        };
+        let mut out = Map::new();
+        out.insert("model".into(), json!("vision"));
+        out.insert("repo".into(), json!("thaitea/laya-vision"));
+        out.insert(
+            "reason".into(),
+            json!(if ad_opt.is_some() {
+                "explicit vision adapter"
+            } else {
+                "multimodal image input"
+            }),
+        );
+        if let Some(ad) = ad_opt {
+            out.insert("adapter".into(), json!(ad));
+        }
+        return json_response(StatusCode::OK, &Value::Object(out));
+    }
     let task = obj.get("task").and_then(Value::as_str);
     let lang = obj.get("lang").and_then(Value::as_str);
     let lang_guess = obj.get("lang_guess").and_then(Value::as_str);
@@ -901,10 +922,22 @@ async fn handle_admin_load(State(state): State<Arc<AppState>>, req: Request) -> 
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "'model' is required.");
     };
     if is_vision_model_name(model) {
+        let path_buf = parsed.path.as_deref().map(PathBuf::from);
+        if let Some(ref pb) = path_buf
+            && pb.to_string_lossy().contains("..")
+        {
+            return json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Relative '..' segments are not allowed in admin 'path'.",
+            );
+        }
         return dispatch_vision_admin_load_http(
             &state,
+            model,
             parsed.device.as_deref(),
             parsed.quant.as_deref(),
+            path_buf.as_deref(),
+            false,
         )
         .await;
     }
@@ -968,7 +1001,7 @@ async fn handle_admin_unload(State(state): State<Arc<AppState>>, req: Request) -
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "'model' is required.");
     };
     if is_vision_model_name(model) {
-        return dispatch_vision_admin_unload_http(&state).await;
+        return dispatch_vision_admin_unload_http(&state, model).await;
     }
     let removed = state.manager.unload_model(model).await;
     let models = state.manager.catalog_snapshot().await;
@@ -996,13 +1029,6 @@ async fn handle_admin_reload(State(state): State<Arc<AppState>>, req: Request) -
     };
 
     if let Some(model) = parsed.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let quant_opt = match parsed.quant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(q) => match q.parse::<QuantFormat>() {
-                Ok(qf) => Some(qf),
-                Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-            },
-        };
         let path_buf = parsed.path.as_deref().map(PathBuf::from);
         if let Some(ref pb) = path_buf
             && pb.to_string_lossy().contains("..")
@@ -1012,6 +1038,24 @@ async fn handle_admin_reload(State(state): State<Arc<AppState>>, req: Request) -
                 "Relative '..' segments are not allowed in admin 'path'.",
             );
         }
+        if is_vision_model_name(model) {
+            return dispatch_vision_admin_load_http(
+                &state,
+                model,
+                parsed.device.as_deref(),
+                parsed.quant.as_deref(),
+                path_buf.as_deref(),
+                true,
+            )
+            .await;
+        }
+        let quant_opt = match parsed.quant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(q) => match q.parse::<QuantFormat>() {
+                Ok(qf) => Some(qf),
+                Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            },
+        };
         match state
             .manager
             .load_or_reload_model(
@@ -1038,14 +1082,26 @@ async fn handle_admin_reload(State(state): State<Arc<AppState>>, req: Request) -
         }
     } else {
         match state.manager.reload_all_active().await {
-            Ok(reloaded) => {
-                let models = state.manager.catalog_snapshot().await;
+            Ok(mut reloaded) => {
+                if let Some(ref vm) = state.vision {
+                    match vm.reload_all_adapters().await {
+                        Ok(vis_reloaded) => reloaded.extend(vis_reloaded),
+                        Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+                    }
+                }
+                let mut models_val = serde_json::to_value(state.manager.catalog_snapshot().await)
+                    .unwrap_or_else(|_| json!([]));
+                if let Some(vision_entries) = fetch_vision_admin_models(&state).await
+                    && let Some(arr) = models_val.as_array_mut()
+                {
+                    arr.extend(vision_entries);
+                }
                 json_response(
                     StatusCode::OK,
                     &json!({
                         "status": "reloaded",
                         "reloaded": reloaded,
-                        "models": models,
+                        "models": models_val,
                     }),
                 )
             }
@@ -1859,7 +1915,7 @@ fn decode_http1_chunked(mut buf: &[u8]) -> std::result::Result<Vec<u8>, String> 
 
 pub(crate) async fn fetch_vision_admin_models(state: &Arc<AppState>) -> Option<Vec<Value>> {
     if let Some(ref vm) = state.vision {
-        return Some(vec![vm.admin_model_entry().await]);
+        return Some(vm.admin_model_entries().await);
     }
     let base = state.cfg.vision_worker_url.as_deref()?;
     match proxy_vision_json(base, "GET", "/v1/admin/models", None, Duration::from_millis(1500)).await {
@@ -1875,9 +1931,10 @@ pub(crate) async fn execute_vision_systemone(
     if let Some(ref vm) = state.vision {
         return vm.predict_systemone(obj).await.map_err(|e| {
             let status = match e {
-                LayaError::InvalidQuestion(_) | LayaError::Config(_) | LayaError::Unsupported(_) => {
-                    StatusCode::UNPROCESSABLE_ENTITY
-                }
+                LayaError::InvalidQuestion(_)
+                | LayaError::Config(_)
+                | LayaError::Unsupported(_)
+                | LayaError::Adapter(_) => StatusCode::UNPROCESSABLE_ENTITY,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, e.to_string())
@@ -1918,9 +1975,10 @@ pub(crate) async fn execute_vision_batch(
     if let Some(ref vm) = state.vision {
         return vm.predict_systemone_batch(obj).await.map_err(|e| {
             let status = match e {
-                LayaError::InvalidQuestion(_) | LayaError::Config(_) | LayaError::Unsupported(_) => {
-                    StatusCode::UNPROCESSABLE_ENTITY
-                }
+                LayaError::InvalidQuestion(_)
+                | LayaError::Config(_)
+                | LayaError::Unsupported(_)
+                | LayaError::Adapter(_) => StatusCode::UNPROCESSABLE_ENTITY,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, e.to_string())
@@ -1956,16 +2014,40 @@ pub(crate) async fn execute_vision_batch(
 
 pub(crate) async fn execute_vision_admin_load(
     state: &Arc<AppState>,
+    model_spec: &str,
     device: Option<&str>,
     quant: Option<&str>,
+    explicit_path: Option<&Path>,
+    force_reload: bool,
 ) -> std::result::Result<Value, (StatusCode, String)> {
     if let Some(ref vm) = state.vision {
+        let adapter_opt = parse_vision_adapter_name(Some(model_spec))
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+        if let Some(ad_name) = adapter_opt {
+            let ad = vm
+                .ensure_adapter_loaded(&ad_name, explicit_path, force_reload)
+                .await
+                .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+            let entries = vm.admin_model_entries().await;
+            return Ok(json!({
+                "status": if force_reload { "reloaded" } else { "loaded" },
+                "model": format!("vision:{ad_name}"),
+                "adapter": ad_name,
+                "version": ad.version,
+                "calibration_only": ad.is_calibration_only(),
+                "rank": ad.rank,
+                "entries": entries,
+            }));
+        }
         vm.ensure_loaded(device, quant)
             .await
             .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+        if force_reload {
+            let _ = vm.reload_all_adapters().await;
+        }
         let entry = vm.admin_model_entry().await;
         return Ok(json!({
-            "status": "loaded",
+            "status": if force_reload { "reloaded" } else { "loaded" },
             "model": "vision",
             "entry": entry,
         }));
@@ -1991,8 +2073,18 @@ pub(crate) async fn execute_vision_admin_load(
 
 pub(crate) async fn execute_vision_admin_unload(
     state: &Arc<AppState>,
+    model_spec: &str,
 ) -> std::result::Result<Value, (StatusCode, String)> {
     if let Some(ref vm) = state.vision {
+        let adapter_opt = parse_vision_adapter_name(Some(model_spec))
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+        if let Some(ad_name) = adapter_opt {
+            let removed = vm.unload_adapter(&ad_name).await;
+            return Ok(json!({
+                "status": if removed { "unloaded" } else { "not_loaded" },
+                "model": format!("vision:{ad_name}"),
+            }));
+        }
         let removed = vm.unload().await;
         return Ok(json!({
             "status": if removed { "unloaded" } else { "not_loaded" },
@@ -2056,17 +2148,22 @@ async fn dispatch_vision_batch_http(
 
 async fn dispatch_vision_admin_load_http(
     state: &Arc<AppState>,
+    model_spec: &str,
     device: Option<&str>,
     quant: Option<&str>,
+    explicit_path: Option<&Path>,
+    force_reload: bool,
 ) -> Response {
-    match execute_vision_admin_load(state, device, quant).await {
+    match execute_vision_admin_load(state, model_spec, device, quant, explicit_path, force_reload)
+        .await
+    {
         Ok(val) => json_response(StatusCode::OK, &val),
         Err((status, msg)) => json_error(status, msg),
     }
 }
 
-async fn dispatch_vision_admin_unload_http(state: &Arc<AppState>) -> Response {
-    match execute_vision_admin_unload(state).await {
+async fn dispatch_vision_admin_unload_http(state: &Arc<AppState>, model_spec: &str) -> Response {
+    match execute_vision_admin_unload(state, model_spec).await {
         Ok(val) => json_response(StatusCode::OK, &val),
         Err((status, msg)) => json_error(status, msg),
     }

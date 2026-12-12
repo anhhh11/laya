@@ -8,7 +8,8 @@ use crate::ops::CpuWeight;
 use crate::pool::CpuThreadPool;
 use crate::simd::{Q8ActBuffer, axpy_f32, dot_f32, layernorm_row_f32};
 use laya_core::vision::{
-    VisionBackend, VisionCheckpointConfig, VisionForwardBatch, VisionForwardOutput, VisionWeights,
+    VisionAdapter, VisionBackend, VisionCheckpointConfig, VisionForwardBatch, VisionForwardOutput,
+    VisionWeights,
 };
 use laya_core::{
     QuantFormat, Result, SimdTier, detect_simd_tier, gelu_erf_f32, quantize_q4_0, quantize_q8_0,
@@ -85,10 +86,24 @@ impl CpuEmbedTable {
     }
 }
 
+fn adapter_cache_tag(adapter: Option<&VisionAdapter>) -> u64 {
+    let Some(ad) = adapter.filter(|a| a.has_vision_tower_deltas()) else {
+        return 0;
+    };
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in ad.name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= ad.version;
+    h = h.wrapping_mul(0x100000001b3);
+    h.max(1)
+}
+
 #[derive(Default)]
 struct CpuImgCache {
-    entries: HashMap<u64, Vec<f32>>,
-    lru: VecDeque<u64>,
+    entries: HashMap<(u64, u64), Vec<f32>>,
+    lru: VecDeque<(u64, u64)>,
 }
 
 struct CpuSiglipLayer {
@@ -445,7 +460,13 @@ impl CpuVisionBackend {
         })
     }
 
-    fn encode_images(&self, patches: &[f32], n_images: usize, act: &mut Q8ActBuffer) -> Vec<f32> {
+    fn encode_images(
+        &self,
+        patches: &[f32],
+        n_images: usize,
+        act: &mut Q8ActBuffer,
+        adapter: Option<&VisionAdapter>,
+    ) -> Vec<f32> {
         let np = self.cfg.num_patches();
         let dv = self.cfg.vision.hidden_size;
         let hv = self.cfg.vision.num_attention_heads;
@@ -488,11 +509,23 @@ impl CpuVisionBackend {
         let mut mlp1 = vec![0.0f32; total_p * iv];
         let scale = 1.0f32 / (dh as f32).sqrt();
 
-        for layer in &self.vision_layers {
+        for (ly_idx, layer) in self.vision_layers.iter().enumerate() {
+            let v_lora = adapter.and_then(|a| a.vision_layers.get(ly_idx));
             layernorm_rows(&x, &layer.ln1_w, &layer.ln1_b, total_p, dv, eps, &mut norm, self.tier);
             layer.q_w.linear(&norm, total_p, Some(&layer.q_b), false, &mut q, act, &self.pool, self.tier);
             layer.k_w.linear(&norm, total_p, Some(&layer.k_b), false, &mut k, act, &self.pool, self.tier);
             layer.v_w.linear(&norm, total_p, Some(&layer.v_b), false, &mut v, act, &self.pool, self.tier);
+            if let Some(vl) = v_lora {
+                if let Some(ref d) = vl.q_proj {
+                    d.apply_f32(&norm, &mut q, total_p);
+                }
+                if let Some(ref d) = vl.k_proj {
+                    d.apply_f32(&norm, &mut k, total_p);
+                }
+                if let Some(ref d) = vl.v_proj {
+                    d.apply_f32(&norm, &mut v, total_p);
+                }
+            }
 
             // Bidirectional full SDPA per image across heads in parallel
             for im in 0..n_images {
@@ -541,16 +574,25 @@ impl CpuVisionBackend {
             }
 
             layer.o_w.linear(&attn, total_p, Some(&layer.o_b), false, &mut proj, act, &self.pool, self.tier);
+            if let Some(ref d) = v_lora.and_then(|vl| vl.out_proj.as_ref()) {
+                d.apply_f32(&attn, &mut proj, total_p);
+            }
             for j in 0..x.len() {
                 x[j] += proj[j];
             }
 
             layernorm_rows(&x, &layer.ln2_w, &layer.ln2_b, total_p, dv, eps, &mut norm, self.tier);
             layer.fc1_w.linear(&norm, total_p, Some(&layer.fc1_b), false, &mut mlp1, act, &self.pool, self.tier);
+            if let Some(ref d) = v_lora.and_then(|vl| vl.fc1.as_ref()) {
+                d.apply_f32(&norm, &mut mlp1, total_p);
+            }
             for v in mlp1.iter_mut() {
                 *v = gelu_tanh_f32(*v);
             }
             layer.fc2_w.linear(&mlp1, total_p, Some(&layer.fc2_b), false, &mut proj, act, &self.pool, self.tier);
+            if let Some(ref d) = v_lora.and_then(|vl| vl.fc2.as_ref()) {
+                d.apply_f32(&mlp1, &mut proj, total_p);
+            }
             for j in 0..x.len() {
                 x[j] += proj[j];
             }
@@ -591,6 +633,9 @@ impl CpuVisionBackend {
             &self.pool,
             self.tier,
         );
+        if let Some(ref d) = adapter.and_then(|a| a.connector.as_ref()) {
+            d.apply_f32(&shuffled, &mut img_feats, n_images * out_seq);
+        }
         img_feats
     }
 }
@@ -625,6 +670,12 @@ impl VisionBackend for CpuVisionBackend {
         let is_block = self.cfg.option_attention == "block";
         let scale = 1.0f32 / (dh as f32).sqrt();
 
+        let adapter = batch
+            .adapter
+            .as_deref()
+            .filter(|a| !a.is_calibration_only());
+        let ad_tag = adapter_cache_tag(adapter);
+
         // 1. Encode shared images ONCE (with 16-entry content-hash feature cache)
         let img_feats = if batch.n_images > 0 {
             let feat_len = self.cfg.image_seq_len * dt;
@@ -637,12 +688,12 @@ impl VisionBackend for CpuVisionBackend {
                 let mut cache = self.img_cache.lock().unwrap();
                 let mut out = Vec::with_capacity(batch.n_images * feat_len);
                 for im in 0..batch.n_images {
-                    let h_key = batch.image_hashes[im];
+                    let h_key = (batch.image_hashes[im], ad_tag);
                     if let Some(hit) = cache.entries.get(&h_key) {
                         out.extend_from_slice(hit);
                     } else {
                         let sl = &batch.image_patches[im * patch_floats..(im + 1) * patch_floats];
-                        let enc = self.encode_images(sl, 1, &mut act);
+                        let enc = self.encode_images(sl, 1, &mut act, adapter);
                         out.extend_from_slice(&enc);
                         if cache.entries.len() >= MAX_CPU_IMG_CACHE
                             && let Some(old_k) = cache.lru.pop_front()
@@ -655,7 +706,7 @@ impl VisionBackend for CpuVisionBackend {
                 }
                 out
             } else {
-                self.encode_images(&batch.image_patches, batch.n_images, &mut act)
+                self.encode_images(&batch.image_patches, batch.n_images, &mut act, adapter)
             }
         } else {
             Vec::new()
@@ -704,11 +755,23 @@ impl VisionBackend for CpuVisionBackend {
         let mut gate = vec![0.0f32; total_m * it];
         let mut up = vec![0.0f32; total_m * it];
 
-        for layer in &self.text_layers {
+        for (ly_idx, layer) in self.text_layers.iter().enumerate() {
+            let t_lora = adapter.and_then(|a| a.text_layers.get(ly_idx));
             rms_norm_rows(&h, &layer.in_norm_w, total_m, dt, eps, &mut xn);
             layer.q_w.linear(&xn, total_m, None, false, &mut q, &mut act, &self.pool, self.tier);
             layer.k_w.linear(&xn, total_m, None, false, &mut k, &mut act, &self.pool, self.tier);
             layer.v_w.linear(&xn, total_m, None, false, &mut v, &mut act, &self.pool, self.tier);
+            if let Some(tl) = t_lora {
+                if let Some(ref d) = tl.q_proj {
+                    d.apply_f32(&xn, &mut q, total_m);
+                }
+                if let Some(ref d) = tl.k_proj {
+                    d.apply_f32(&xn, &mut k, total_m);
+                }
+                if let Some(ref d) = tl.v_proj {
+                    d.apply_f32(&xn, &mut v, total_m);
+                }
+            }
 
             for b in 0..bsz {
                 let l_b = batch.lens[b];
@@ -780,6 +843,9 @@ impl VisionBackend for CpuVisionBackend {
             }
 
             layer.o_w.linear(&attn, total_m, None, false, &mut proj, &mut act, &self.pool, self.tier);
+            if let Some(ref d) = t_lora.and_then(|tl| tl.o_proj.as_ref()) {
+                d.apply_f32(&attn, &mut proj, total_m);
+            }
             for j in 0..h.len() {
                 h[j] += proj[j];
             }
@@ -787,10 +853,21 @@ impl VisionBackend for CpuVisionBackend {
             rms_norm_rows(&h, &layer.post_norm_w, total_m, dt, eps, &mut xn);
             layer.gate_w.linear(&xn, total_m, None, false, &mut gate, &mut act, &self.pool, self.tier);
             layer.up_w.linear(&xn, total_m, None, false, &mut up, &mut act, &self.pool, self.tier);
+            if let Some(tl) = t_lora {
+                if let Some(ref d) = tl.gate_proj {
+                    d.apply_f32(&xn, &mut gate, total_m);
+                }
+                if let Some(ref d) = tl.up_proj {
+                    d.apply_f32(&xn, &mut up, total_m);
+                }
+            }
             for j in 0..gate.len() {
                 gate[j] = silu_f32(gate[j]) * up[j];
             }
             layer.down_w.linear(&gate, total_m, None, false, &mut proj, &mut act, &self.pool, self.tier);
+            if let Some(ref d) = t_lora.and_then(|tl| tl.down_proj.as_ref()) {
+                d.apply_f32(&gate, &mut proj, total_m);
+            }
             for j in 0..h.len() {
                 h[j] += proj[j];
             }
