@@ -13,8 +13,10 @@ pub mod engine;
 pub mod ops;
 pub mod pool;
 pub mod simd;
+pub mod vision;
 
 pub use engine::CpuBackend;
 pub use ops::CpuWeight;
 pub use pool::CpuThreadPool;
 pub use simd::{Q8ActBuffer, is_tier_supported_on_host};
+pub use vision::CpuVisionBackend;

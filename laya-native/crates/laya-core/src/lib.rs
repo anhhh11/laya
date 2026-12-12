@@ -14,6 +14,7 @@ pub mod lang;
 pub mod lora;
 pub mod sequence;
 pub mod tokenizer;
+pub mod vision;
 pub mod weights;
 
 pub use answers::{
@@ -39,6 +40,12 @@ pub use sequence::{
     QuestionSet, QuestionType, SequenceBuilder, collate_sequences, deduplicate_sequences,
 };
 pub use tokenizer::{HfTokenizer, LayaTokenizer, SpecialTokens};
+pub use vision::{
+    ImageRef, LlamaLayerWeights, RgbImage, SiglipLayerWeights, VisionBackend,
+    VisionCheckpointConfig, VisionForwardBatch, VisionForwardOutput, VisionModelRunner,
+    VisionWeights, decode_image_bytes, decode_image_inline, extract_vision_refs,
+    preprocess_image_to_patches,
+};
 pub use weights::{
     ActHeadWeights, DecisionHeadLayerWeights, EmbeddingStore, EncoderLayerWeights,
     LayaModelWeights, LinearWeight, QuantFormat, QuantQ4_0, QuantQ8_0, QuantW8A16, RawTensorWrite,
