@@ -162,6 +162,7 @@ async fn test_http_api_admin_manager_lru_lora_and_zero_downtime_reload() {
             runtime_assets_dir: None,
             datasets_dir: Some(_tmp.path().join("datasets")),
             vision_worker_url: None,
+            vision_cfg: None,
         },
     );
     let app = build_router(state);
@@ -624,6 +625,7 @@ async fn test_phase3_mcp_stdio_http_template_feedback_prelabel_train_and_skill_z
             runtime_assets_dir: None,
             datasets_dir: Some(datasets_dir.clone()),
             vision_worker_url: None,
+            vision_cfg: None,
         },
     );
     let app = build_router(state);

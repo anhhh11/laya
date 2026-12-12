@@ -9,6 +9,7 @@ use crate::trainer::{
     TrainJobRequest, TrainingManager, build_dataset_template, build_prelabel_payload,
     parse_optional_min_conf, resolve_default_datasets_dir,
 };
+use crate::vision::{NativeVisionConfig, NativeVisionManager};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
@@ -63,6 +64,7 @@ pub struct ServerHttpConfig {
     pub runtime_assets_dir: Option<PathBuf>,
     pub datasets_dir: Option<PathBuf>,
     pub vision_worker_url: Option<String>,
+    pub vision_cfg: Option<NativeVisionConfig>,
 }
 
 impl Default for ServerHttpConfig {
@@ -74,6 +76,7 @@ impl Default for ServerHttpConfig {
             runtime_assets_dir: None,
             datasets_dir: None,
             vision_worker_url: None,
+            vision_cfg: None,
         }
     }
 }
@@ -82,6 +85,7 @@ pub struct AppState {
     pub manager: Arc<ModelManager>,
     pub batcher: Arc<NativeBatcher>,
     pub trainer: Arc<TrainingManager>,
+    pub vision: Option<Arc<NativeVisionManager>>,
     pub semaphore: Arc<Semaphore>,
     pub cfg: ServerHttpConfig,
 }
@@ -95,13 +99,19 @@ impl AppState {
         let cap = cfg.max_concurrent.clamp(1, 4096);
         let ds_dir = resolve_default_datasets_dir(cfg.datasets_dir.clone());
         let trainer = TrainingManager::new(ds_dir, Arc::clone(&manager));
+        let vision = cfg.vision_cfg.clone().map(NativeVisionManager::new);
         Arc::new(Self {
             manager,
             batcher,
             trainer,
+            vision,
             semaphore: Arc::new(Semaphore::new(cap)),
             cfg,
         })
+    }
+
+    pub fn vision_enabled(&self) -> bool {
+        self.vision.is_some() || self.cfg.vision_worker_url.is_some()
     }
 }
 
@@ -569,7 +579,7 @@ async fn handle_systemone(State(state): State<Arc<AppState>>, req: Request) -> R
     let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
         return busy_503_response();
     };
-    let limit = if state.cfg.vision_worker_url.is_some() {
+    let limit = if state.vision_enabled() {
         MAX_VISION_BODY_BYTES
     } else {
         MAX_BODY_BYTES
@@ -583,7 +593,7 @@ async fn handle_systemone(State(state): State<Arc<AppState>>, req: Request) -> R
     };
 
     if is_vision_payload(obj) {
-        return forward_vision_http(&state, "POST", "/v1/systemone", Some(&val)).await;
+        return dispatch_vision_systemone_http(&state, obj, &val).await;
     }
 
     let opts = match parse_common_predict_options(obj, state.manager.cfg.jev_strict) {
@@ -659,7 +669,7 @@ async fn handle_systemone_batch(State(state): State<Arc<AppState>>, req: Request
     let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
         return busy_503_response();
     };
-    let limit = if state.cfg.vision_worker_url.is_some() {
+    let limit = if state.vision_enabled() {
         MAX_VISION_BODY_BYTES
     } else {
         MAX_BODY_BYTES
@@ -673,7 +683,7 @@ async fn handle_systemone_batch(State(state): State<Arc<AppState>>, req: Request
     };
 
     if is_vision_payload(obj) {
-        return forward_vision_http(&state, "POST", "/v1/systemone/batch", Some(&val)).await;
+        return dispatch_vision_batch_http(&state, obj, &val).await;
     }
 
     let base_opts = match parse_common_predict_options(obj, state.manager.cfg.jev_strict) {
@@ -870,7 +880,7 @@ async fn handle_admin_models(State(state): State<Arc<AppState>>, headers: Header
             "idle_unload_secs": cfg.idle_unload_secs,
             "default_device": cfg.default_device,
             "default_quant": cfg.default_quant.as_str(),
-            "vision_enabled": state.cfg.vision_worker_url.is_some(),
+            "vision_enabled": state.vision_enabled(),
         }),
     )
 }
@@ -891,7 +901,12 @@ async fn handle_admin_load(State(state): State<Arc<AppState>>, req: Request) -> 
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "'model' is required.");
     };
     if is_vision_model_name(model) {
-        return forward_vision_http(&state, "POST", "/v1/admin/models/load", Some(&json!({}))).await;
+        return dispatch_vision_admin_load_http(
+            &state,
+            parsed.device.as_deref(),
+            parsed.quant.as_deref(),
+        )
+        .await;
     }
     let quant_opt = match parsed.quant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
@@ -953,7 +968,7 @@ async fn handle_admin_unload(State(state): State<Arc<AppState>>, req: Request) -
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "'model' is required.");
     };
     if is_vision_model_name(model) {
-        return forward_vision_http(&state, "POST", "/v1/admin/models/unload", Some(&json!({}))).await;
+        return dispatch_vision_admin_unload_http(&state).await;
     }
     let removed = state.manager.unload_model(model).await;
     let models = state.manager.catalog_snapshot().await;
@@ -1843,10 +1858,217 @@ fn decode_http1_chunked(mut buf: &[u8]) -> std::result::Result<Vec<u8>, String> 
 }
 
 pub(crate) async fn fetch_vision_admin_models(state: &Arc<AppState>) -> Option<Vec<Value>> {
+    if let Some(ref vm) = state.vision {
+        return Some(vec![vm.admin_model_entry().await]);
+    }
     let base = state.cfg.vision_worker_url.as_deref()?;
     match proxy_vision_json(base, "GET", "/v1/admin/models", None, Duration::from_millis(1500)).await {
         Ok((200, val)) => val.get("models").and_then(Value::as_array).cloned(),
         _ => None,
+    }
+}
+
+pub(crate) async fn execute_vision_systemone(
+    state: &Arc<AppState>,
+    obj: &Map<String, Value>,
+) -> std::result::Result<(Value, f64), (StatusCode, String)> {
+    if let Some(ref vm) = state.vision {
+        return vm.predict_systemone(obj).await.map_err(|e| {
+            let status = match e {
+                LayaError::InvalidQuestion(_) | LayaError::Config(_) | LayaError::Unsupported(_) => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, e.to_string())
+        });
+    }
+    let Some(base) = state.cfg.vision_worker_url.as_deref() else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Image inputs require --vision-model (LAYA_VISION_MODEL) or --vision-worker-url (LAYA_VISION_WORKER_URL).".into(),
+        ));
+    };
+    let payload = Value::Object(obj.clone());
+    let t0 = Instant::now();
+    let (code, val) = proxy_vision_json(base, "POST", "/v1/systemone", Some(&payload), VISION_PROXY_TIMEOUT)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Vision worker error: {e}")))?;
+    if (200..300).contains(&code) {
+        let ms = val
+            .get("infer_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0);
+        Ok((val, ms))
+    } else {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+        let msg = val
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Vision worker HTTP {code}: {val}"));
+        Err((status, msg))
+    }
+}
+
+pub(crate) async fn execute_vision_batch(
+    state: &Arc<AppState>,
+    obj: &Map<String, Value>,
+) -> std::result::Result<(Value, f64), (StatusCode, String)> {
+    if let Some(ref vm) = state.vision {
+        return vm.predict_systemone_batch(obj).await.map_err(|e| {
+            let status = match e {
+                LayaError::InvalidQuestion(_) | LayaError::Config(_) | LayaError::Unsupported(_) => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, e.to_string())
+        });
+    }
+    let Some(base) = state.cfg.vision_worker_url.as_deref() else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Image inputs require --vision-model (LAYA_VISION_MODEL) or --vision-worker-url (LAYA_VISION_WORKER_URL).".into(),
+        ));
+    };
+    let payload = Value::Object(obj.clone());
+    let t0 = Instant::now();
+    let (code, val) = proxy_vision_json(base, "POST", "/v1/systemone/batch", Some(&payload), VISION_PROXY_TIMEOUT)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Vision worker error: {e}")))?;
+    if (200..300).contains(&code) {
+        let ms = val
+            .get("infer_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0);
+        Ok((val, ms))
+    } else {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+        let msg = val
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Vision worker HTTP {code}: {val}"));
+        Err((status, msg))
+    }
+}
+
+pub(crate) async fn execute_vision_admin_load(
+    state: &Arc<AppState>,
+    device: Option<&str>,
+    quant: Option<&str>,
+) -> std::result::Result<Value, (StatusCode, String)> {
+    if let Some(ref vm) = state.vision {
+        vm.ensure_loaded(device, quant)
+            .await
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+        let entry = vm.admin_model_entry().await;
+        return Ok(json!({
+            "status": "loaded",
+            "model": "vision",
+            "entry": entry,
+        }));
+    }
+    let Some(base) = state.cfg.vision_worker_url.as_deref() else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Vision is not configured (--vision-model or --vision-worker-url).".into(),
+        ));
+    };
+    let (code, val) = proxy_vision_json(base, "POST", "/v1/admin/models/load", Some(&json!({})), VISION_PROXY_TIMEOUT)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Vision worker error: {e}")))?;
+    if (200..300).contains(&code) {
+        Ok(val)
+    } else {
+        Err((
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            format!("Vision load HTTP {code}: {val}"),
+        ))
+    }
+}
+
+pub(crate) async fn execute_vision_admin_unload(
+    state: &Arc<AppState>,
+) -> std::result::Result<Value, (StatusCode, String)> {
+    if let Some(ref vm) = state.vision {
+        let removed = vm.unload().await;
+        return Ok(json!({
+            "status": if removed { "unloaded" } else { "not_loaded" },
+            "model": "vision",
+        }));
+    }
+    let Some(base) = state.cfg.vision_worker_url.as_deref() else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Vision is not configured (--vision-model or --vision-worker-url).".into(),
+        ));
+    };
+    let (code, val) = proxy_vision_json(base, "POST", "/v1/admin/models/unload", Some(&json!({})), Duration::from_secs(15))
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Vision worker error: {e}")))?;
+    if (200..300).contains(&code) {
+        Ok(val)
+    } else {
+        Err((
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            format!("Vision unload HTTP {code}: {val}"),
+        ))
+    }
+}
+
+async fn dispatch_vision_systemone_http(
+    state: &Arc<AppState>,
+    obj: &Map<String, Value>,
+    raw_val: &Value,
+) -> Response {
+    if state.vision.is_some() {
+        return match execute_vision_systemone(state, obj).await {
+            Ok((payload, infer_ms)) => {
+                let mut resp = json_response(StatusCode::OK, &payload);
+                attach_inference_headers(&mut resp, infer_ms);
+                resp
+            }
+            Err((status, msg)) => json_error(status, msg),
+        };
+    }
+    forward_vision_http(state, "POST", "/v1/systemone", Some(raw_val)).await
+}
+
+async fn dispatch_vision_batch_http(
+    state: &Arc<AppState>,
+    obj: &Map<String, Value>,
+    raw_val: &Value,
+) -> Response {
+    if state.vision.is_some() {
+        return match execute_vision_batch(state, obj).await {
+            Ok((payload, infer_ms)) => {
+                let mut resp = json_response(StatusCode::OK, &payload);
+                attach_inference_headers(&mut resp, infer_ms);
+                resp
+            }
+            Err((status, msg)) => json_error(status, msg),
+        };
+    }
+    forward_vision_http(state, "POST", "/v1/systemone/batch", Some(raw_val)).await
+}
+
+async fn dispatch_vision_admin_load_http(
+    state: &Arc<AppState>,
+    device: Option<&str>,
+    quant: Option<&str>,
+) -> Response {
+    match execute_vision_admin_load(state, device, quant).await {
+        Ok(val) => json_response(StatusCode::OK, &val),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dispatch_vision_admin_unload_http(state: &Arc<AppState>) -> Response {
+    match execute_vision_admin_unload(state).await {
+        Ok(val) => json_response(StatusCode::OK, &val),
+        Err((status, msg)) => json_error(status, msg),
     }
 }
 
@@ -1859,7 +2081,7 @@ async fn forward_vision_http(
     let Some(base) = state.cfg.vision_worker_url.as_deref() else {
         return json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Image inputs require a local vision worker (--vision-worker-url / LAYA_VISION_WORKER_URL).",
+            "Image inputs require --vision-model (LAYA_VISION_MODEL) or --vision-worker-url (LAYA_VISION_WORKER_URL).",
         );
     };
     let t0 = Instant::now();
@@ -1884,6 +2106,9 @@ async fn handle_vision_health(State(state): State<Arc<AppState>>, headers: Heade
     if !is_authorized(&headers, state.cfg.api_key.as_deref()) {
         return unauthorized_response();
     }
+    if let Some(ref vm) = state.vision {
+        return json_response(StatusCode::OK, &vm.health_json().await);
+    }
     if state.cfg.vision_worker_url.is_none() {
         return json_response(
             StatusCode::OK,
@@ -1904,7 +2129,10 @@ async fn handle_vision_systemone(State(state): State<Arc<AppState>>, req: Reques
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    forward_vision_http(&state, "POST", "/v1/systemone", Some(&val)).await
+    let Some(obj) = val.as_object() else {
+        return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Body must be a JSON object.");
+    };
+    dispatch_vision_systemone_http(&state, obj, &val).await
 }
 
 async fn handle_vision_step(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -1918,5 +2146,18 @@ async fn handle_vision_step(State(state): State<Arc<AppState>>, req: Request) ->
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let Some(obj) = val.as_object() else {
+        return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Body must be a JSON object.");
+    };
+    if let Some(ref vm) = state.vision {
+        return match vm.predict_step(obj).await {
+            Ok((payload, infer_ms)) => {
+                let mut resp = json_response(StatusCode::OK, &payload);
+                attach_inference_headers(&mut resp, infer_ms);
+                resp
+            }
+            Err(e) => map_laya_error(e),
+        };
+    }
     forward_vision_http(&state, "POST", "/v1/vision/step", Some(&val)).await
 }

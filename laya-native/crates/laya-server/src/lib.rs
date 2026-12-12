@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod ref_backend;
 pub mod skill_export;
 pub mod trainer;
+pub mod vision;
 
 pub use backends::{
     BackendSlotSpec, HostBackendsSummary, SimpleTestTokenizer, WgpuDeviceSummary,
@@ -37,3 +38,4 @@ pub use trainer::{
     DatasetValidationFailure, EvalMetrics, RowValidationError, TrainJobRecord, TrainJobRequest,
     TrainingManager, build_dataset_template, validate_csv_dataset, validate_jsonl_dataset,
 };
+pub use vision::{NativeVisionConfig, NativeVisionManager};

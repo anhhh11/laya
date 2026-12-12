@@ -4,8 +4,9 @@
 
 use crate::backends::discover_host_backends;
 use crate::http::{
-    AppState, execute_batch_inference, fetch_vision_admin_models, is_vision_model_name,
-    is_vision_payload, proxy_vision_json,
+    AppState, execute_batch_inference, execute_vision_admin_load, execute_vision_admin_unload,
+    execute_vision_batch, execute_vision_systemone, fetch_vision_admin_models,
+    is_vision_model_name, is_vision_payload,
 };
 use crate::trainer::{TrainJobRequest, parse_optional_min_conf};
 use laya_core::{
@@ -236,26 +237,13 @@ async fn execute_tool_call(
     match tool_name {
         "laya_decide" => {
             if is_vision_payload(&args) {
-                let base = state.cfg.vision_worker_url.as_deref().ok_or_else(|| {
-                    "Image inputs require a vision worker (--vision-worker-url).".to_string()
-                })?;
-                let payload = Value::Object(args);
-                let (code, val) = proxy_vision_json(
-                    base,
-                    "POST",
-                    "/v1/systemone",
-                    Some(&payload),
-                    std::time::Duration::from_secs(30),
-                )
-                .await?;
-                if (200..300).contains(&code) {
-                    return Ok(val);
+                let (mut val, infer_ms) = execute_vision_systemone(state, &args)
+                    .await
+                    .map_err(|(_, msg)| msg)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("inference_ms".into(), json!((infer_ms * 1000.0).round() / 1000.0));
                 }
-                return Err(val
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("Vision worker HTTP {code}: {val}")));
+                return Ok(val);
             }
             let state_val = args
                 .get("state")
@@ -311,26 +299,13 @@ async fn execute_tool_call(
         }
         "laya_decide_batch" => {
             if is_vision_payload(&args) {
-                let base = state.cfg.vision_worker_url.as_deref().ok_or_else(|| {
-                    "Image inputs require a vision worker (--vision-worker-url).".to_string()
-                })?;
-                let payload = Value::Object(args);
-                let (code, val) = proxy_vision_json(
-                    base,
-                    "POST",
-                    "/v1/systemone/batch",
-                    Some(&payload),
-                    std::time::Duration::from_secs(30),
-                )
-                .await?;
-                if (200..300).contains(&code) {
-                    return Ok(val);
+                let (mut val, infer_ms) = execute_vision_batch(state, &args)
+                    .await
+                    .map_err(|(_, msg)| msg)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("inference_ms".into(), json!((infer_ms * 1000.0).round() / 1000.0));
                 }
-                return Err(val
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("Vision worker HTTP {code}: {val}")));
+                return Ok(val);
             }
             let states_arr = args
                 .get("states")
@@ -439,7 +414,7 @@ async fn execute_tool_call(
                 "idle_unload_secs": cfg.idle_unload_secs,
                 "default_device": cfg.default_device,
                 "default_quant": cfg.default_quant.as_str(),
-                "vision_enabled": state.cfg.vision_worker_url.is_some(),
+                "vision_enabled": state.vision_enabled(),
             }))
         }
         "laya_load_model" => {
@@ -450,21 +425,19 @@ async fn execute_tool_call(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "'model' is required.".to_string())?;
             if is_vision_model_name(model) {
-                let base = state.cfg.vision_worker_url.as_deref().ok_or_else(|| {
-                    "Vision worker is not configured (--vision-worker-url).".to_string()
-                })?;
-                let (code, val) = proxy_vision_json(
-                    base,
-                    "POST",
-                    "/v1/admin/models/load",
-                    Some(&json!({})),
-                    std::time::Duration::from_secs(30),
-                )
-                .await?;
-                if (200..300).contains(&code) {
-                    return Ok(val);
-                }
-                return Err(format!("Vision load HTTP {code}: {val}"));
+                let dev_opt = args
+                    .get("device")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let quant_opt = args
+                    .get("quant")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                return execute_vision_admin_load(state, dev_opt, quant_opt)
+                    .await
+                    .map_err(|(_, msg)| msg);
             }
             let quant_opt = match args
                 .get("quant")
@@ -500,21 +473,9 @@ async fn execute_tool_call(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "'model' is required.".to_string())?;
             if is_vision_model_name(model) {
-                let base = state.cfg.vision_worker_url.as_deref().ok_or_else(|| {
-                    "Vision worker is not configured (--vision-worker-url).".to_string()
-                })?;
-                let (code, val) = proxy_vision_json(
-                    base,
-                    "POST",
-                    "/v1/admin/models/unload",
-                    Some(&json!({})),
-                    std::time::Duration::from_secs(15),
-                )
-                .await?;
-                if (200..300).contains(&code) {
-                    return Ok(val);
-                }
-                return Err(format!("Vision unload HTTP {code}: {val}"));
+                return execute_vision_admin_unload(state)
+                    .await
+                    .map_err(|(_, msg)| msg);
             }
             let removed = state.manager.unload_model(model).await;
             let models = state.manager.catalog_snapshot().await;

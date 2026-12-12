@@ -12,6 +12,7 @@ use crate::manager::{
 };
 use crate::mcp::{McpStdioTarget, normalize_remote_mcp_url, run_mcp_stdio_loop};
 use crate::skill_export::write_skill_export_to_disk;
+use crate::vision::NativeVisionConfig;
 use axum::serve::ListenerExt;
 use clap::{ArgAction, Parser, Subcommand};
 use laya_core::{
@@ -174,7 +175,16 @@ pub struct ServeArgs {
     pub jev_strict: bool,
     #[arg(long, env = "LAYA_ALLOW_MODEL_DOWNLOAD", default_value_t = false)]
     pub allow_model_download: bool,
-    /// Optional local Vision sidecar URL (e.g. `http://127.0.0.1:7886`) for image+text `/v1/systemone` requests
+    /// Optional path to a native SmolVLM-201M Laya vision checkpoint directory (zero-Python CUDA/CPU)
+    #[arg(long, env = "LAYA_VISION_MODEL")]
+    pub vision_model: Option<PathBuf>,
+    /// Execution device for the native vision model: `auto` (free-VRAM CUDA or CPU), `cuda:N`, or `cpu`
+    #[arg(long, env = "LAYA_VISION_DEVICE", default_value = "auto")]
+    pub vision_device: String,
+    /// Quantization for native vision on CPU: `auto` (`q8_0`), `q8_0`, `fp32`, or `fp16` (CUDA always uses FP16)
+    #[arg(long, env = "LAYA_VISION_QUANT", default_value = "auto")]
+    pub vision_quant: String,
+    /// Optional legacy local Vision sidecar URL (e.g. `http://127.0.0.1:7886`) if `--vision-model` is unset
     #[arg(long, env = "LAYA_VISION_WORKER_URL")]
     pub vision_worker_url: Option<String>,
     #[arg(long, default_value_t = false)]
@@ -1039,10 +1049,30 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
     } else {
         args.default_model.clone()
     };
-    let effective_preload = if args.preload.trim().eq_ignore_ascii_case("auto") {
+    let preload_raw = if args.preload.trim().eq_ignore_ascii_case("auto") {
         auto_tier2_model.unwrap_or_else(|| "multilingual".into())
     } else {
         args.preload.clone()
+    };
+    let preload_vision = preload_raw.trim().eq_ignore_ascii_case("all")
+        || preload_raw
+            .split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("vision"));
+    let effective_preload = if preload_raw.trim().eq_ignore_ascii_case("all")
+        || preload_raw.trim().eq_ignore_ascii_case("none")
+    {
+        preload_raw
+    } else {
+        let kept: Vec<&str> = preload_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("vision"))
+            .collect();
+        if kept.is_empty() {
+            "none".into()
+        } else {
+            kept.join(",")
+        }
     };
     let preload_is_default = args.preload.trim().eq_ignore_ascii_case("multilingual")
         || args.preload.trim().eq_ignore_ascii_case("auto");
@@ -1080,6 +1110,14 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_end_matches('/').to_string());
 
+    let vision_cfg = args.vision_model.clone().map(|dir| NativeVisionConfig {
+        model_dir: dir,
+        device: args.vision_device.clone(),
+        quant: args.vision_quant.clone(),
+        threads,
+        jev_strict: args.jev_strict,
+    });
+
     let http_cfg = ServerHttpConfig {
         api_key,
         max_concurrent: args.max_concurrent,
@@ -1087,9 +1125,28 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         runtime_assets_dir: find_runtime_assets_dir(),
         datasets_dir: args.datasets_dir.clone(),
         vision_worker_url: vision_worker_url.clone(),
+        vision_cfg: vision_cfg.clone(),
     };
 
     let app_state = AppState::new(Arc::clone(&mgr), batcher, http_cfg);
+    if preload_vision
+        && let Some(ref vm) = app_state.vision
+    {
+        let t_v = Instant::now();
+        vm.ensure_loaded(None, None).await?;
+        eprintln!(
+            "[laya-server] preloaded native vision ({}) in {:.1} ms",
+            vm.model_path().display(),
+            t_v.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    let vision_summary = if let Some(ref vc) = vision_cfg {
+        format!("native({}, dev={})", vc.model_dir.display(), vc.device)
+    } else if let Some(ref url) = vision_worker_url {
+        format!("worker({url})")
+    } else {
+        "disabled".to_string()
+    };
     let app = build_router(app_state);
 
     #[cfg(unix)]
@@ -1119,11 +1176,11 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
     let local_addr = listener.local_addr()?;
 
     eprintln!(
-        "[laya-server] listening on http://{local_addr} | loaded={:?} | preload={} | lazy_auto_load={} | vision_worker={} | playground=http://{local_addr}/playground",
+        "[laya-server] listening on http://{local_addr} | loaded={:?} | preload={} | lazy_auto_load={} | vision={} | playground=http://{local_addr}/playground",
         mgr.loaded_names(),
         args.preload,
         args.lazy_auto_load,
-        vision_worker_url.as_deref().unwrap_or("disabled"),
+        vision_summary,
     );
 
     let listener = listener.tap_io(|tcp_stream| {
@@ -1360,6 +1417,17 @@ pub async fn run_mcp(args: McpArgs) -> Result<()> {
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty());
+    let vision_cfg = std::env::var("LAYA_VISION_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|dir| NativeVisionConfig {
+            model_dir: PathBuf::from(dir),
+            device: std::env::var("LAYA_VISION_DEVICE").unwrap_or_else(|_| "auto".into()),
+            quant: std::env::var("LAYA_VISION_QUANT").unwrap_or_else(|_| "auto".into()),
+            threads,
+            jev_strict: false,
+        });
     let http_cfg = ServerHttpConfig {
         api_key: None,
         max_concurrent: 64,
@@ -1367,6 +1435,7 @@ pub async fn run_mcp(args: McpArgs) -> Result<()> {
         runtime_assets_dir: None,
         datasets_dir: args.datasets_dir,
         vision_worker_url,
+        vision_cfg,
     };
     let app_state = AppState::new(mgr, batcher, http_cfg);
     run_mcp_stdio_loop(McpStdioTarget::Local(app_state)).await
