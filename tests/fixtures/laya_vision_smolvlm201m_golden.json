@@ -1,0 +1,126 @@
+{
+  "checkpoint": "thaitea/laya-vision",
+  "dtype": "float16",
+  "preprocess": "gpu",
+  "synthetic_scene": {
+    "width": 320,
+    "height": 240,
+    "sky": [
+      110,
+      185,
+      250
+    ],
+    "grass_y": 150,
+    "grass": [
+      45,
+      160,
+      55
+    ],
+    "sun": [
+      257,
+      47,
+      27,
+      [
+        255,
+        230,
+        60
+      ]
+    ],
+    "ball": [
+      150,
+      170,
+      30,
+      [
+        220,
+        35,
+        35
+      ]
+    ]
+  },
+  "note": "simple scene check",
+  "questions": {
+    "scene": {
+      "type": "choice",
+      "instructions": "Where is this scene?",
+      "criteria": [
+        "outdoors daytime",
+        "indoors bedroom",
+        "underwater",
+        "night city"
+      ]
+    },
+    "color": {
+      "type": "choice",
+      "instructions": "What color is the round ball on the grass?",
+      "criteria": [
+        "red",
+        "blue",
+        "purple",
+        "black"
+      ]
+    },
+    "has_sun": {
+      "type": "noul",
+      "instructions": "Is there a bright yellow sun in the sky?"
+    }
+  },
+  "expected_answers": {
+    "scene": {
+      "type": "choice",
+      "choice": "outdoors daytime",
+      "confidence": 0.3513,
+      "probabilities": {
+        "outdoors daytime": 0.6855,
+        "indoors bedroom": 0.2069,
+        "underwater": 0.0555,
+        "night city": 0.0522
+      },
+      "answer_confidence": 0.6855,
+      "action": {
+        "act_probability": 0.9196
+      },
+      "x_jev_confidence": 0.5806
+    },
+    "color": {
+      "type": "choice",
+      "choice": "red",
+      "confidence": 0.661,
+      "probabilities": {
+        "red": 0.889,
+        "blue": 0.0424,
+        "purple": 0.0364,
+        "black": 0.0322
+      },
+      "answer_confidence": 0.889,
+      "action": {
+        "act_probability": 0.8546
+      },
+      "x_jev_confidence": 0.852
+    },
+    "has_sun": {
+      "type": "noul",
+      "noul": 0.9,
+      "confidence": 0.9,
+      "answer_confidence": 0.9,
+      "action": {
+        "act_probability": 0.9982
+      }
+    }
+  },
+  "expected_static_step_color": {
+    "type": "choice",
+    "choice": "red",
+    "probabilities": {
+      "red": 0.8539,
+      "blue": 0.0561,
+      "purple": 0.0482,
+      "black": 0.0418
+    },
+    "confidence": 0.5849,
+    "answer_confidence": 0.8539,
+    "action": {
+      "act_probability": 0.8832
+    },
+    "x_jev_confidence": 0.8052
+  }
+}
