@@ -57,31 +57,34 @@ impl NativeVisionManager {
         self.loaded.lock().await.is_some()
     }
 
-    /// Ensure the native vision runner is loaded (reloading if `device` or `quant` override differs).
+    /// Ensure the native vision runner is loaded (reloading only if an explicit `device` or `quant`
+    /// override differs from the currently loaded runner).
     pub async fn ensure_loaded(
         &self,
         device_override: Option<&str>,
         quant_override: Option<&str>,
     ) -> Result<Arc<VisionModelRunner>> {
-        let desired_dev = device_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.cfg.device)
-            .to_string();
-        let desired_quant = quant_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.cfg.quant)
-            .to_string();
+        let dev_ov = device_override.map(str::trim).filter(|s| !s.is_empty());
+        let quant_ov = quant_override.map(str::trim).filter(|s| !s.is_empty());
 
         let mut guard = self.loaded.lock().await;
-        if let Some(ref mut cur) = *guard
-            && cur.device_spec == desired_dev
-            && cur.quant_spec == desired_quant
-        {
-            cur.last_used = Instant::now();
-            return Ok(Arc::clone(&cur.runner));
+        if let Some(ref mut cur) = *guard {
+            let dev_matches = dev_ov.is_none_or(|d| cur.device_spec == d);
+            let quant_matches = quant_ov.is_none_or(|q| cur.quant_spec == q);
+            if dev_matches && quant_matches {
+                cur.last_used = Instant::now();
+                return Ok(Arc::clone(&cur.runner));
+            }
         }
+
+        let desired_dev = dev_ov
+            .map(str::to_string)
+            .or_else(|| guard.as_ref().map(|c| c.device_spec.clone()))
+            .unwrap_or_else(|| self.cfg.device.clone());
+        let desired_quant = quant_ov
+            .map(str::to_string)
+            .or_else(|| guard.as_ref().map(|c| c.quant_spec.clone()))
+            .unwrap_or_else(|| self.cfg.quant.clone());
 
         // Drop old runner BEFORE allocating new GPU/CPU weights to avoid double peak memory.
         *guard = None;
@@ -498,7 +501,23 @@ fn build_vision_backend(
     if let Some(cuda_idx) = want_cuda_idx {
         #[cfg(feature = "cuda")]
         {
-            let be = laya_cuda::CudaVisionBackend::from_weights(weights, cuda_idx)?;
+            let (cuda_quant, fp16_accum) = match quant_lower {
+                "" | "auto" | "fp16" | "f16" => (QuantFormat::Fp16, false),
+                "fp16_fast" | "fp16_acc16" | "acc16" => (QuantFormat::Fp16, true),
+                "w8a16" | "q8" | "q8_0" | "int8" => (QuantFormat::W8A16, false),
+                "w8a16_fast" => (QuantFormat::W8A16, true),
+                other => {
+                    return Err(LayaError::Config(format!(
+                        "unsupported CUDA vision quant '{other}'; expected auto, fp16, fp16_fast, w8a16, or q8_0"
+                    )));
+                }
+            };
+            let be = laya_cuda::CudaVisionBackend::from_weights_with_options(
+                weights,
+                cuda_idx,
+                cuda_quant,
+                fp16_accum,
+            )?;
             return Ok(Arc::new(be));
         }
         #[cfg(not(feature = "cuda"))]
@@ -513,16 +532,17 @@ fn build_vision_backend(
         }
     }
 
-    // 2. Portable Multi-ISA CPU Vision fallback (`Q8_0` default or explicit `fp32` / `fp16`)
+    // 2. Portable Multi-ISA CPU Vision fallback (`Q8_0` default, or `q4_0`, `fp32`, `fp16`)
     #[cfg(feature = "cpu")]
     {
         let qf = match quant_lower {
             "" | "auto" | "q8" | "q8_0" => QuantFormat::Q8_0,
+            "q4" | "q4_0" => QuantFormat::Q4_0,
             "fp32" | "f32" => QuantFormat::Fp32,
             "fp16" | "f16" => QuantFormat::Fp16,
             other => {
                 return Err(LayaError::Config(format!(
-                    "unsupported CPU vision quant '{other}'; expected auto, q8_0, fp32, or fp16"
+                    "unsupported CPU vision quant '{other}'; expected auto, q8_0, q4_0, fp32, or fp16"
                 )));
             }
         };

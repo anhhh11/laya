@@ -181,7 +181,7 @@ pub struct ServeArgs {
     /// Execution device for the native vision model: `auto` (free-VRAM CUDA or CPU), `cuda:N`, or `cpu`
     #[arg(long, env = "LAYA_VISION_DEVICE", default_value = "auto")]
     pub vision_device: String,
-    /// Quantization for native vision on CPU: `auto` (`q8_0`), `q8_0`, `fp32`, or `fp16` (CUDA always uses FP16)
+    /// Quantization for native vision: `auto` (`fp16` on CUDA, `q8_0` on CPU), `fp16`, `fp16_fast`, `w8a16`, `q8_0`, `q4_0`, or `fp32`
     #[arg(long, env = "LAYA_VISION_QUANT", default_value = "auto")]
     pub vision_quant: String,
     /// Optional legacy local Vision sidecar URL (e.g. `http://127.0.0.1:7886`) if `--vision-model` is unset
