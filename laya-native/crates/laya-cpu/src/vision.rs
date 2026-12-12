@@ -10,8 +10,86 @@ use crate::simd::{Q8ActBuffer, axpy_f32, dot_f32, layernorm_row_f32};
 use laya_core::vision::{
     VisionBackend, VisionCheckpointConfig, VisionForwardBatch, VisionForwardOutput, VisionWeights,
 };
-use laya_core::{QuantFormat, Result, SimdTier, detect_simd_tier, gelu_erf_f32, quantize_q8_0};
+use laya_core::{
+    QuantFormat, Result, SimdTier, detect_simd_tier, gelu_erf_f32, quantize_q4_0, quantize_q8_0,
+};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+
+const MAX_CPU_IMG_CACHE: usize = 16;
+
+enum CpuEmbedTable {
+    Fp32 {
+        data: Vec<f32>,
+        cols: usize,
+    },
+    RowQ8 {
+        data: Vec<i8>,
+        scales: Vec<f32>,
+        cols: usize,
+    },
+}
+
+impl CpuEmbedTable {
+    fn build(data: Vec<f32>, vocab: usize, cols: usize, use_row_q8: bool) -> Self {
+        if !use_row_q8 {
+            return Self::Fp32 { data, cols };
+        }
+        let mut q = vec![0i8; vocab * cols];
+        let mut scales = vec![0.0f32; vocab];
+        for r in 0..vocab {
+            let src = &data[r * cols..(r + 1) * cols];
+            let mut max_abs = 0.0f32;
+            for &v in src {
+                let av = v.abs();
+                if av > max_abs {
+                    max_abs = av;
+                }
+            }
+            let sc = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+            let inv = 1.0 / sc;
+            scales[r] = sc;
+            let dst = &mut q[r * cols..(r + 1) * cols];
+            for c in 0..cols {
+                dst[c] = (src[c] * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        Self::RowQ8 {
+            data: q,
+            scales,
+            cols,
+        }
+    }
+
+    fn memory_bytes(&self) -> u64 {
+        match self {
+            Self::Fp32 { data, .. } => (data.len() * 4) as u64,
+            Self::RowQ8 { data, scales, .. } => (data.len() + scales.len() * 4) as u64,
+        }
+    }
+
+    #[inline]
+    fn gather_row(&self, idx: usize, dst: &mut [f32]) {
+        match self {
+            Self::Fp32 { data, cols } => {
+                dst.copy_from_slice(&data[idx * *cols..(idx + 1) * *cols]);
+            }
+            Self::RowQ8 { data, scales, cols } => {
+                let sc = scales[idx];
+                let src = &data[idx * *cols..(idx + 1) * *cols];
+                for (d, &q) in dst.iter_mut().zip(src.iter()) {
+                    *d = (q as f32) * sc;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CpuImgCache {
+    entries: HashMap<u64, Vec<f32>>,
+    lru: VecDeque<u64>,
+}
 
 struct CpuSiglipLayer {
     ln1_w: Vec<f32>,
@@ -67,6 +145,7 @@ fn make_weight(data: Vec<f32>, rows: usize, cols: usize, quant: QuantFormat) -> 
             rows,
             cols,
         },
+        QuantFormat::Q4_0 => CpuWeight::Q4_0(quantize_q4_0(&data, rows, cols)),
         _ => CpuWeight::Q8_0(quantize_q8_0(&data, rows, cols)),
     }
 }
@@ -169,6 +248,7 @@ pub struct CpuVisionBackend {
     tier: SimdTier,
     pool: Arc<CpuThreadPool>,
     act_buf: Mutex<Q8ActBuffer>,
+    img_cache: Mutex<CpuImgCache>,
     // Vision tower
     patch_emb_w: CpuWeight,
     patch_emb_b: Vec<f32>,
@@ -179,7 +259,7 @@ pub struct CpuVisionBackend {
     // Connector
     connector_proj_w: CpuWeight,
     // Text tower
-    embed_tokens: Vec<f32>,
+    embed_tokens: CpuEmbedTable,
     text_layers: Vec<CpuLlamaLayer>,
     text_final_norm_w: Vec<f32>,
     rope_cos: Vec<f32>,
@@ -262,7 +342,9 @@ impl CpuVisionBackend {
         }
 
         let connector_proj_w = make_weight(w.connector_proj_w, dt, conn_in, eff_quant);
-        mem_bytes += connector_proj_w.memory_bytes() + (w.embed_tokens.len() * 4) as u64;
+        let use_row_q8_emb = matches!(eff_quant, QuantFormat::Q8_0 | QuantFormat::Q4_0 | QuantFormat::W8A16);
+        let embed_tokens = CpuEmbedTable::build(w.embed_tokens, cfg.text.vocab_size, dt, use_row_q8_emb);
+        mem_bytes += connector_proj_w.memory_bytes() + embed_tokens.memory_bytes();
 
         let mut text_layers = Vec::with_capacity(w.text_layers.len());
         for l in w.text_layers {
@@ -333,6 +415,7 @@ impl CpuVisionBackend {
             tier,
             pool,
             act_buf: Mutex::new(Q8ActBuffer::default()),
+            img_cache: Mutex::new(CpuImgCache::default()),
             patch_emb_w,
             patch_emb_b: w.patch_emb_b,
             pos_emb: w.pos_emb,
@@ -340,7 +423,7 @@ impl CpuVisionBackend {
             vision_post_ln_w: w.vision_post_ln_w,
             vision_post_ln_b: w.vision_post_ln_b,
             connector_proj_w,
-            embed_tokens: w.embed_tokens,
+            embed_tokens,
             text_layers,
             text_final_norm_w: w.text_final_norm_w,
             rope_cos,
@@ -542,9 +625,38 @@ impl VisionBackend for CpuVisionBackend {
         let is_block = self.cfg.option_attention == "block";
         let scale = 1.0f32 / (dh as f32).sqrt();
 
-        // 1. Encode shared images ONCE
+        // 1. Encode shared images ONCE (with 16-entry content-hash feature cache)
         let img_feats = if batch.n_images > 0 {
-            self.encode_images(&batch.image_patches, batch.n_images, &mut act)
+            let feat_len = self.cfg.image_seq_len * dt;
+            let has_hashes = batch.image_hashes.len() == batch.n_images;
+            if has_hashes {
+                let patch_floats = self.cfg.num_patches()
+                    * 3
+                    * self.cfg.vision.patch_size
+                    * self.cfg.vision.patch_size;
+                let mut cache = self.img_cache.lock().unwrap();
+                let mut out = Vec::with_capacity(batch.n_images * feat_len);
+                for im in 0..batch.n_images {
+                    let h_key = batch.image_hashes[im];
+                    if let Some(hit) = cache.entries.get(&h_key) {
+                        out.extend_from_slice(hit);
+                    } else {
+                        let sl = &batch.image_patches[im * patch_floats..(im + 1) * patch_floats];
+                        let enc = self.encode_images(sl, 1, &mut act);
+                        out.extend_from_slice(&enc);
+                        if cache.entries.len() >= MAX_CPU_IMG_CACHE
+                            && let Some(old_k) = cache.lru.pop_front()
+                        {
+                            cache.entries.remove(&old_k);
+                        }
+                        cache.entries.insert(h_key, enc);
+                        cache.lru.push_back(h_key);
+                    }
+                }
+                out
+            } else {
+                self.encode_images(&batch.image_patches, batch.n_images, &mut act)
+            }
         } else {
             Vec::new()
         };
@@ -577,7 +689,7 @@ impl VisionBackend for CpuVisionBackend {
                     img_slot += 1;
                 } else {
                     let idx = (tid as usize).min(vocab - 1);
-                    dst.copy_from_slice(&self.embed_tokens[idx * dt..(idx + 1) * dt]);
+                    self.embed_tokens.gather_row(idx, dst);
                 }
             }
         }

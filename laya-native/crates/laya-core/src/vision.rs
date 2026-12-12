@@ -529,6 +529,76 @@ fn composed_lanczos_sparse(n_in: usize, n_stage1: usize, n_out: usize) -> Arc<Sp
     arc
 }
 
+/// Compact GPU-uploadable sparse banded Lanczos-3 table for one axis (`[S, N_in]`).
+#[derive(Debug, Clone)]
+pub struct SparseLanczosTable {
+    pub row_lo: Vec<i32>,
+    pub row_len: Vec<i32>,
+    pub row_off: Vec<i32>,
+    pub weights: Vec<f32>,
+}
+
+fn flatten_sparse_axis(rows: &SparseAxisF32) -> SparseLanczosTable {
+    let mut row_lo = Vec::with_capacity(rows.len());
+    let mut row_len = Vec::with_capacity(rows.len());
+    let mut row_off = Vec::with_capacity(rows.len());
+    let mut weights = Vec::new();
+    for (lo, coeffs) in rows {
+        row_lo.push(*lo as i32);
+        row_len.push(coeffs.len() as i32);
+        row_off.push(weights.len() as i32);
+        weights.extend_from_slice(coeffs);
+    }
+    SparseLanczosTable {
+        row_lo,
+        row_len,
+        row_off,
+        weights,
+    }
+}
+
+/// Build (cached) sparse banded vertical & horizontal Lanczos-3 tables for GPU preprocessing.
+pub fn build_lanczos_tables_for_image(
+    height: usize,
+    width: usize,
+    image_size: usize,
+) -> (SparseLanczosTable, SparseLanczosTable) {
+    let (h1, w1) = if height >= width {
+        (
+            LANCZOS_STAGE1,
+            (((width as f64) * (LANCZOS_STAGE1 as f64) / (height as f64)).round() as usize).max(1),
+        )
+    } else {
+        (
+            (((height as f64) * (LANCZOS_STAGE1 as f64) / (width as f64)).round() as usize).max(1),
+            LANCZOS_STAGE1,
+        )
+    };
+    let wh = composed_lanczos_sparse(height, h1, image_size);
+    let ww = composed_lanczos_sparse(width, w1, image_size);
+    (flatten_sparse_axis(&wh), flatten_sparse_axis(&ww))
+}
+
+/// Fast deterministic 64-bit content hash of an `RgbImage` (dimensions + RGB bytes) for GPU feature caching.
+pub fn hash_rgb_image(img: &RgbImage) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, img.width as u64);
+    mix(&mut h, img.height as u64);
+    let chunks = img.data.chunks_exact(8);
+    let rem = chunks.remainder();
+    for ch in chunks {
+        mix(&mut h, u64::from_le_bytes(ch.try_into().unwrap()));
+    }
+    for &b in rem {
+        mix(&mut h, b as u64);
+    }
+    h
+}
+
 /// Exact composed Lanczos-3 resize (`H×W -> 2048 -> image_size`), normalization `(v - 127.5) / 127.5`,
 /// and patch unfolding into `[num_patches, 3 * patch_size * patch_size]` (`[1024, 768]`) ready for
 /// a single GEMM with `patch_embedding.weight`.
@@ -1051,9 +1121,13 @@ impl VisionWeights {
 
 #[derive(Debug, Clone)]
 pub struct VisionForwardBatch {
-    /// Patch-unfolded image tensors for the unique images shared by this state:
-    /// length = `n_images * num_patches * (3 * patch_size * patch_size)`.
+    /// Patch-unfolded image tensors for CPU backends:
+    /// length = `n_images * num_patches * (3 * patch_size * patch_size)` (empty when `prefers_raw_images()` is true).
     pub image_patches: Vec<f32>,
+    /// Raw RGB images passed straight to GPU backends (`prefers_raw_images() == true`) for GPU Lanczos-3 resize.
+    pub raw_images: Vec<RgbImage>,
+    /// Deterministic 64-bit content hashes of the `n_images` images for image-feature caching.
+    pub image_hashes: Vec<u64>,
     pub n_images: usize,
     pub batch_size: usize,
     pub max_len: usize,
@@ -1087,6 +1161,10 @@ pub trait VisionBackend: Send + Sync {
     fn device_label(&self) -> String;
     fn dtype_label(&self) -> &'static str;
     fn memory_mb(&self) -> f64;
+    /// When `true`, `VisionModelRunner` skips CPU Lanczos-3 and passes raw RGB images to `forward()`.
+    fn prefers_raw_images(&self) -> bool {
+        false
+    }
     fn forward(&self, batch: &VisionForwardBatch) -> Result<VisionForwardOutput>;
 }
 
@@ -1126,13 +1204,24 @@ impl VisionModelRunner {
 
         let prefix_ids = build_vlm_prefix_ids(&self.tokenizer, n_images, self.cfg.image_seq_len)?;
 
-        // Preprocess unique images ONCE -> patch-unfolded f32 buffers
-        let patch_floats = self.cfg.num_patches() * 3 * self.cfg.vision.patch_size * self.cfg.vision.patch_size;
-        let mut image_patches = Vec::with_capacity(n_images * patch_floats);
-        for im in images {
-            let p = preprocess_image_to_patches(im, self.cfg.vision.image_size, self.cfg.vision.patch_size);
-            image_patches.extend_from_slice(&p);
-        }
+        // Compute fast content hashes for feature caching, and skip CPU Lanczos when backend runs on GPU!
+        let image_hashes: Vec<u64> = images.iter().map(hash_rgb_image).collect();
+        let (image_patches, raw_images) = if self.backend.prefers_raw_images() {
+            (Vec::new(), images.to_vec())
+        } else {
+            let patch_floats =
+                self.cfg.num_patches() * 3 * self.cfg.vision.patch_size * self.cfg.vision.patch_size;
+            let mut patches = Vec::with_capacity(n_images * patch_floats);
+            for im in images {
+                let p = preprocess_image_to_patches(
+                    im,
+                    self.cfg.vision.image_size,
+                    self.cfg.vision.patch_size,
+                );
+                patches.extend_from_slice(&p);
+            }
+            (patches, Vec::new())
+        };
 
         let mut seqs = Vec::with_capacity(qset.items.len());
         let mut q_order: Vec<(&str, &Question)> = Vec::with_capacity(qset.items.len());
@@ -1172,6 +1261,8 @@ impl VisionModelRunner {
 
         let batch = VisionForwardBatch {
             image_patches,
+            raw_images,
+            image_hashes,
             n_images,
             batch_size: bsz,
             max_len: batch_max_l,

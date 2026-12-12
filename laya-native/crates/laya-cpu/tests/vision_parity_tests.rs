@@ -44,9 +44,13 @@ fn test_real_smolvlm201m_cpu_golden_parity_if_present() {
     let dir = Path::new(&dir_str);
     assert!(dir.is_dir(), "LAYA_VISION_TEST_DIR does not exist: {dir_str}");
 
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .join("tests/fixtures/laya_vision_smolvlm201m_golden.json");
+    let fixture_path = std::env::var("LAYA_VISION_GOLDEN_PATH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .join("tests/fixtures/laya_vision_smolvlm201m_golden.json")
+        });
     let fixture: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&fixture_path).expect("read golden fixture"))
             .expect("parse golden fixture");
@@ -59,6 +63,7 @@ fn test_real_smolvlm201m_cpu_golden_parity_if_present() {
     for (label, quant, tol) in [
         ("FP32", QuantFormat::Fp32, 0.005f64),
         ("Q8_0", QuantFormat::Q8_0, 0.045f64),
+        ("Q4_0", QuantFormat::Q4_0, 0.25f64),
     ] {
         let t_load = Instant::now();
         let weights = VisionWeights::load_from_dir(dir).expect("load weights");
@@ -73,6 +78,14 @@ fn test_real_smolvlm201m_cpu_golden_parity_if_present() {
             .predict_single(&[scene.clone()], &state_text, questions, &PredictOptions::default())
             .expect("vision predict");
         let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
+
+        // 2nd call hits the CPU image feature LRU cache (skips 12L SigLIP!)
+        let t_cached = Instant::now();
+        let out_cached = runner
+            .predict_single(&[scene.clone()], &state_text, questions, &PredictOptions::default())
+            .expect("vision predict cached");
+        let cached_ms = t_cached.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(out["answers"], out_cached["answers"]);
 
         let got = &out["answers"];
         let mut max_dp = 0.0f64;
@@ -92,7 +105,7 @@ fn test_real_smolvlm201m_cpu_golden_parity_if_present() {
             }
         }
         eprintln!(
-            "[CpuVisionBackend {label}] load={load_ms:.1}ms infer_3q={inf_ms:.1}ms max_|dp|={max_dp:.5} mem={:.1}MB\n  got={}",
+            "[CpuVisionBackend {label}] load={load_ms:.1}ms new_img_3q={inf_ms:.1}ms cached_img_3q={cached_ms:.1}ms max_|dp|={max_dp:.5} mem={:.1}MB\n  got={}",
             runner.backend.memory_mb(),
             serde_json::to_string(got).unwrap()
         );
