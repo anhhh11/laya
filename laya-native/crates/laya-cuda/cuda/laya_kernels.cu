@@ -1376,3 +1376,579 @@ __device__ __forceinline__ void w8a16_reduce_body(
 
 extern "C" __global__ void laya_w8a16_reduce_4(const float* ws, half* C, int MN) { w8a16_reduce_body<4>(ws, C, MN); }
 extern "C" __global__ void laya_w8a16_reduce_2(const float* ws, half* C, int MN) { w8a16_reduce_body<2>(ws, C, MN); }
+
+// =============================================================================================
+// Multimodal Vision (SigLIP-B/16 + 4x Pixel-Shuffle + SmolLM2 GQA Block-Mask + FP32 Head)
+// =============================================================================================
+
+extern "C" __global__ void laya_vis_add_bias_pos_f16(
+    half* __restrict__ x,
+    const half* __restrict__ bias,
+    const half* __restrict__ pos_emb,
+    int N_img,
+    int NP,
+    int D
+) {
+    int total = N_img * NP * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int d = idx % D;
+        int p = (idx / D) % NP;
+        float v = __half2float(x[idx]) + __half2float(bias[d]) + __half2float(pos_emb[p * D + d]);
+        x[idx] = __float2half_rn(v);
+    }
+}
+
+extern "C" __global__ void laya_vis_add_bias_f16(
+    half* __restrict__ x,
+    const half* __restrict__ bias,
+    int M,
+    int D
+) {
+    int total = M * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int d = idx % D;
+        x[idx] = __float2half_rn(__half2float(x[idx]) + __half2float(bias[d]));
+    }
+}
+
+extern "C" __global__ void laya_vis_bias_gelu_tanh_f16(
+    half* __restrict__ x,
+    const half* __restrict__ bias,
+    int M,
+    int D
+) {
+    int total = M * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int d = idx % D;
+        float v = __half2float(x[idx]) + __half2float(bias[d]);
+        float g = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+        x[idx] = __float2half_rn(g);
+    }
+}
+
+extern "C" __global__ void laya_vis_res_add_bias_f16(
+    half* __restrict__ x,
+    const half* __restrict__ delta,
+    const half* __restrict__ bias,
+    int M,
+    int D
+) {
+    int total = M * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int d = idx % D;
+        float v = __half2float(x[idx]) + __half2float(delta[idx]) + (bias ? __half2float(bias[d]) : 0.0f);
+        x[idx] = __float2half_rn(v);
+    }
+}
+
+extern "C" __global__ void laya_vis_ln_f16(
+    const half* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    half* __restrict__ out,
+    int M,
+    int D,
+    float eps
+) {
+    int row = blockIdx.x;
+    if (row >= M) return;
+    const half* xr = x + static_cast<size_t>(row) * D;
+    half* orow = out + static_cast<size_t>(row) * D;
+
+    float sum = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        sum += __half2float(xr[d]);
+    }
+    __shared__ float smem[32];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+    if (lane == 0) smem[wid] = sum;
+    __syncthreads();
+    int nwarps = blockDim.x >> 5;
+    float mean = 0.0f;
+    if (wid == 0) {
+        float v = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
+        if (lane == 0) smem[0] = v / static_cast<float>(D);
+    }
+    __syncthreads();
+    mean = smem[0];
+
+    float var = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float diff = __half2float(xr[d]) - mean;
+        var += diff * diff;
+    }
+    for (int off = 16; off > 0; off >>= 1) var += __shfl_xor_sync(0xffffffff, var, off);
+    if (lane == 0) smem[wid] = var;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
+        if (lane == 0) smem[0] = rsqrtf(v / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float y = (__half2float(xr[d]) - mean) * inv * w[d] + b[d];
+        orow[d] = __float2half_rn(y);
+    }
+}
+
+extern "C" __global__ void laya_vis_rmsnorm_f16(
+    const half* __restrict__ x,
+    const float* __restrict__ w,
+    half* __restrict__ out,
+    int M,
+    int D,
+    float eps
+) {
+    int row = blockIdx.x;
+    if (row >= M) return;
+    const half* xr = x + static_cast<size_t>(row) * D;
+    half* orow = out + static_cast<size_t>(row) * D;
+
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = __half2float(xr[d]);
+        ss += v * v;
+    }
+    __shared__ float smem[32];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, off);
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    int nwarps = blockDim.x >> 5;
+    if (wid == 0) {
+        float v = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
+        if (lane == 0) smem[0] = rsqrtf(v / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        orow[d] = __float2half_rn(__half2float(xr[d]) * inv * w[d]);
+    }
+}
+
+extern "C" __global__ void laya_vis_pixel_shuffle_f16(
+    const half* __restrict__ x,
+    half* __restrict__ out,
+    int N_img,
+    int grid,
+    int sf,
+    int Dv
+) {
+    int out_grid = grid / sf;
+    int out_seq = out_grid * out_grid;
+    int conn_in = sf * sf * Dv;
+    int total = N_img * out_seq * conn_in;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int d = idx % Dv;
+    int rem = idx / Dv;
+    int sub = rem % (sf * sf);
+    rem /= (sf * sf);
+    int out_tok = rem % out_seq;
+    int im = rem / out_seq;
+
+    int bh = out_tok / out_grid;
+    int bw = out_tok % out_grid;
+    int dh = sub / sf;
+    int dw = sub % sf;
+    int src_patch = (bh * sf + dh) * grid + (bw * sf + dw);
+    out[idx] = x[(static_cast<size_t>(im) * (grid * grid) + src_patch) * Dv + d];
+}
+
+extern "C" __global__ void laya_vis_emb_splice_f16(
+    const int* __restrict__ tok_or_img,
+    const half* __restrict__ emb_tok,
+    const half* __restrict__ img_feats,
+    half* __restrict__ out,
+    int M,
+    int D,
+    int vocab
+) {
+    int total = M * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int m = idx / D;
+    int d = idx % D;
+    int code = tok_or_img[m];
+    if (code < 0) {
+        int slot = -code - 1;
+        out[idx] = img_feats[static_cast<size_t>(slot) * D + d];
+    } else {
+        int tid = code < vocab ? code : (vocab - 1);
+        out[idx] = emb_tok[static_cast<size_t>(tid) * D + d];
+    }
+}
+
+extern "C" __global__ void laya_vis_rope_gqa_f16(
+    half* __restrict__ Q,
+    half* __restrict__ K,
+    const int* __restrict__ pos_ids,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    int M,
+    int Hq,
+    int Hkv,
+    int Dh
+) {
+    int half_d = Dh >> 1;
+    int total_q = M * Hq * half_d;
+    int total_k = M * Hkv * half_d;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total_q) {
+        int j = idx % half_d;
+        int rem = idx / half_d;
+        int h = rem % Hq;
+        int m = rem / Hq;
+        int pos = pos_ids[m];
+        float c = cos_tbl[pos * half_d + j];
+        float s = sin_tbl[pos * half_d + j];
+        size_t base = (static_cast<size_t>(m) * Hq + h) * Dh;
+        float x0 = __half2float(Q[base + j]);
+        float x1 = __half2float(Q[base + half_d + j]);
+        Q[base + j] = __float2half_rn(x0 * c - x1 * s);
+        Q[base + half_d + j] = __float2half_rn(x1 * c + x0 * s);
+    }
+    if (idx < total_k) {
+        int j = idx % half_d;
+        int rem = idx / half_d;
+        int h = rem % Hkv;
+        int m = rem / Hkv;
+        int pos = pos_ids[m];
+        float c = cos_tbl[pos * half_d + j];
+        float s = sin_tbl[pos * half_d + j];
+        size_t base = (static_cast<size_t>(m) * Hkv + h) * Dh;
+        float x0 = __half2float(K[base + j]);
+        float x1 = __half2float(K[base + half_d + j]);
+        K[base + j] = __float2half_rn(x0 * c - x1 * s);
+        K[base + half_d + j] = __float2half_rn(x1 * c + x0 * s);
+    }
+}
+
+extern "C" __global__ void laya_vis_swiglu_f16(
+    const half* __restrict__ gate,
+    const half* __restrict__ up,
+    half* __restrict__ out,
+    int N
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < N) {
+        float g = __half2float(gate[idx]);
+        float u = __half2float(up[idx]);
+        float s = g / (1.0f + expf(-g));
+        out[idx] = __float2half_rn(s * u);
+    }
+}
+
+// Warp-cooperative register-resident online-softmax FlashAttention (Dh = 64, FP16 I/O, FP32 accum).
+// 4 warps/block = 4 queries/block; cooperative 32-key SMEM tile (8 KB SMEM -> high occupancy).
+// mode: 0 = full bidirectional (SigLIP), 1 = causal, 2 = causal + bidirectional option span [s0, s1)
+extern "C" __global__ void __launch_bounds__(128, 4) laya_vis_sdpa_d64_f16(
+    const half* __restrict__ Q,
+    const half* __restrict__ K,
+    const half* __restrict__ V,
+    half* __restrict__ O,
+    const int* __restrict__ row_offsets,
+    const int* __restrict__ lens,
+    const int* __restrict__ span_s0,
+    const int* __restrict__ span_s1,
+    int B,
+    int Hq,
+    int Hkv,
+    int mode
+) {
+    int b = blockIdx.z;
+    int hq = blockIdx.y;
+    if (b >= B || hq >= Hq) return;
+
+    int L = lens[b];
+    int r_off = row_offsets[b];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qi = blockIdx.x * 4 + wid;
+    int kv_h = hq / (Hq / Hkv);
+    int Dq = Hq * 64;
+    int Dkv = Hkv * 64;
+
+    int k_limit = 0;
+    if (qi < L) {
+        if (mode == 0) {
+            k_limit = L;
+        } else if (mode == 2) {
+            int s0 = span_s0[b];
+            int s1 = span_s1[b];
+            k_limit = (qi >= s0 && qi < s1) ? (s1 < L ? s1 : L) : (qi + 1);
+        } else {
+            k_limit = qi + 1;
+        }
+    }
+
+    float q0 = 0.0f, q1 = 0.0f;
+    if (qi < L) {
+        const half* qp = Q + static_cast<size_t>(r_off + qi) * Dq + hq * 64;
+        q0 = __half2float(qp[lane]) * 0.125f;
+        q1 = __half2float(qp[lane + 32]) * 0.125f;
+    }
+
+    __shared__ half sK[32][64];
+    __shared__ half sV[32][64];
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    int block_q_end = (blockIdx.x * 4 + 4 < L) ? (blockIdx.x * 4 + 4) : L;
+    int block_k_end = L;
+    if (mode == 1) {
+        block_k_end = block_q_end;
+    }
+
+    for (int k0 = 0; k0 < block_k_end; k0 += 32) {
+        // Cooperatively load 32 x 64 K and V into SMEM using 128 threads (16 elements/thread -> 4 half2)
+        for (int t = threadIdx.x; t < 32 * 64; t += 128) {
+            int tk = t >> 6;
+            int td = t & 63;
+            int gk = k0 + tk;
+            if (gk < L) {
+                size_t off = static_cast<size_t>(r_off + gk) * Dkv + kv_h * 64 + td;
+                sK[tk][td] = K[off];
+                sV[tk][td] = V[off];
+            } else {
+                sK[tk][td] = __float2half_rn(0.0f);
+                sV[tk][td] = __float2half_rn(0.0f);
+            }
+        }
+        __syncthreads();
+
+        if (qi < L && k0 < k_limit) {
+            int tile_end = k_limit - k0;
+            if (tile_end > 32) tile_end = 32;
+            for (int tk = 0; tk < tile_end; ++tk) {
+                float dot = q0 * __half2float(sK[tk][lane]) + q1 * __half2float(sK[tk][lane + 32]);
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffff, dot, off);
+                }
+                float m_new = fmaxf(m_max, dot);
+                float alpha = expf(m_max - m_new);
+                float p = expf(dot - m_new);
+                l_sum = l_sum * alpha + p;
+                acc0 = acc0 * alpha + p * __half2float(sV[tk][lane]);
+                acc1 = acc1 * alpha + p * __half2float(sV[tk][lane + 32]);
+                m_max = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (qi < L) {
+        float inv = 1.0f / fmaxf(l_sum, 1e-12f);
+        half* op = O + static_cast<size_t>(r_off + qi) * Dq + hq * 64;
+        op[lane] = __float2half_rn(acc0 * inv);
+        op[lane + 32] = __float2half_rn(acc1 * inv);
+    }
+}
+
+extern "C" __global__ void laya_vis_f16_to_f32_type_emb(
+    const half* __restrict__ x,
+    const float* __restrict__ type_emb,
+    const int* __restrict__ tok_qtype,
+    float* __restrict__ out,
+    int M,
+    int D
+) {
+    int total = M * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int m = idx / D;
+        int d = idx % D;
+        int qt = tok_qtype[m];
+        out[idx] = __half2float(x[idx]) + type_emb[qt * D + d];
+    }
+}
+
+extern "C" __global__ void laya_vis_ln_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int M,
+    int D,
+    float eps
+) {
+    int row = blockIdx.x;
+    if (row >= M) return;
+    const float* xr = x + static_cast<size_t>(row) * D;
+    float* orow = out + static_cast<size_t>(row) * D;
+
+    float sum = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) sum += xr[d];
+    __shared__ float smem[32];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int nwarps = blockDim.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, off);
+    if (lane == 0) smem[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
+        if (lane == 0) smem[0] = v / static_cast<float>(D);
+    }
+    __syncthreads();
+    float mean = smem[0];
+
+    float var = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float diff = xr[d] - mean;
+        var += diff * diff;
+    }
+    for (int off = 16; off > 0; off >>= 1) var += __shfl_xor_sync(0xffffffff, var, off);
+    if (lane == 0) smem[wid] = var;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
+        if (lane == 0) smem[0] = rsqrtf(v / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        orow[d] = (xr[d] - mean) * inv * w[d] + b[d];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) laya_vis_head_sdpa_d64_f32(
+    const float* __restrict__ qkv,
+    float* __restrict__ O,
+    const int* __restrict__ row_offsets,
+    const int* __restrict__ lens,
+    int B,
+    int H
+) {
+    int b = blockIdx.z;
+    int h = blockIdx.y;
+    if (b >= B || h >= H) return;
+
+    int L = lens[b];
+    int r_off = row_offsets[b];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qi = blockIdx.x * 4 + wid;
+    int D = H * 64;
+    int stride3 = 3 * D;
+
+    float q0 = 0.0f, q1 = 0.0f;
+    if (qi < L) {
+        const float* qp = qkv + static_cast<size_t>(r_off + qi) * stride3 + h * 64;
+        q0 = qp[lane] * 0.125f;
+        q1 = qp[lane + 32] * 0.125f;
+    }
+
+    __shared__ float sK[16][64];
+    __shared__ float sV[16][64];
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (int k0 = 0; k0 < L; k0 += 16) {
+        for (int t = threadIdx.x; t < 16 * 64; t += 128) {
+            int tk = t >> 6;
+            int td = t & 63;
+            int gk = k0 + tk;
+            if (gk < L) {
+                size_t base = static_cast<size_t>(r_off + gk) * stride3 + h * 64 + td;
+                sK[tk][td] = qkv[base + D];
+                sV[tk][td] = qkv[base + 2 * D];
+            } else {
+                sK[tk][td] = 0.0f;
+                sV[tk][td] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        if (qi < L) {
+            int tile_end = L - k0;
+            if (tile_end > 16) tile_end = 16;
+            for (int tk = 0; tk < tile_end; ++tk) {
+                float dot = q0 * sK[tk][lane] + q1 * sK[tk][lane + 32];
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffff, dot, off);
+                }
+                float m_new = fmaxf(m_max, dot);
+                float alpha = expf(m_max - m_new);
+                float p = expf(dot - m_new);
+                l_sum = l_sum * alpha + p;
+                acc0 = acc0 * alpha + p * sV[tk][lane];
+                acc1 = acc1 * alpha + p * sV[tk][lane + 32];
+                m_max = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (qi < L) {
+        float inv = 1.0f / fmaxf(l_sum, 1e-12f);
+        float* op = O + static_cast<size_t>(r_off + qi) * D + h * 64;
+        op[lane] = acc0 * inv;
+        op[lane + 32] = acc1 * inv;
+    }
+}
+
+extern "C" __global__ void laya_vis_res_add_bias_f32(
+    float* __restrict__ x,
+    const float* __restrict__ delta,
+    const float* __restrict__ bias,
+    int M,
+    int D
+) {
+    int total = M * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int d = idx % D;
+        x[idx] += delta[idx] + (bias ? bias[d] : 0.0f);
+    }
+}
+
+extern "C" __global__ void laya_vis_bias_relu_f32(
+    float* __restrict__ x,
+    const float* __restrict__ bias,
+    int M,
+    int D
+) {
+    int total = M * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int d = idx % D;
+        float v = x[idx] + bias[d];
+        x[idx] = v > 0.0f ? v : 0.0f;
+    }
+}
+
+extern "C" __global__ void laya_vis_add_bias_f32(
+    float* __restrict__ x,
+    const float* __restrict__ bias,
+    int M,
+    int D
+) {
+    int total = M * D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        int d = idx % D;
+        x[idx] += bias[d];
+    }
+}

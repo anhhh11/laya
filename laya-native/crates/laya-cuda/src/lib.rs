@@ -8,9 +8,11 @@
 
 pub mod engine;
 pub mod ffi;
+pub mod vision;
 
 pub use engine::{CudaBackend, CudaBackendOptions, CudaQuantMode};
 pub use ffi::{CudaDeviceInfo, probe_cuda_devices};
+pub use vision::CudaVisionBackend;
 
 /// Returns `true` if at least one NVIDIA CUDA GPU and `libcublas` are available at runtime.
 pub fn cuda_available() -> bool {
