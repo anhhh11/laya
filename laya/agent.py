@@ -303,6 +303,19 @@ def _mps_amp_min_rows() -> int:
         return MPS_AMP_MIN_ROWS_DEFAULT
 
 
+def _mps_amp_dtype() -> torch.dtype:
+    """Precision asked for on Apple MPS: fp16 by default, or LAYA_MPS_AMP=fp16|bf16|fp32."""
+    raw = os.environ.get("LAYA_MPS_AMP", "").strip().lower()
+    if raw in ("", "fp16", "float16"):
+        return torch.float16
+    if raw in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if raw in ("fp32", "float32"):
+        return torch.float32
+    raise ValueError("LAYA_MPS_AMP=%r is not an MPS precision; use fp16, float16, bf16, bfloat16, "
+                     "fp32 or float32" % os.environ["LAYA_MPS_AMP"])
+
+
 def _cuda_amp_dtype(checkpoint_default: Optional[str]) -> torch.dtype:
     """Precision asked for on CUDA: the checkpoint's `amp_dtype` (bf16 for the shipped checkpoints),
     or LAYA_CUDA_AMP=fp16|float16|bf16|bfloat16|fp32|float32 when set. fp16 stays 2-10x closer to
@@ -905,8 +918,13 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
                     else:
                         self.dtype = requested
         elif self.device.type == "mps":
-            self.amp_enabled = True
-            self.dtype = torch.float16
+            mps_req = _mps_amp_dtype()
+            if mps_req == torch.float32:
+                self.amp_enabled = False
+                self.dtype = torch.float32
+            else:
+                self.amp_enabled = True
+                self.dtype = mps_req
         elif self.device.type == "xpu":
             # Device selection above already requires torch.xpu for an xpu device; the probe
             # also guards hand-built agents on builds without an XPU autocast backend.
@@ -1490,6 +1508,8 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
                     self.model.to(self.device)
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
+                    elif held_device.type == "mps" and hasattr(torch, "mps") and torch.backends.mps.is_available():
+                        torch.mps.empty_cache()
                     try:
                         return run()
                     finally:

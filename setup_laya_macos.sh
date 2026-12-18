@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Reproducible local setup for Laya on this machine (macOS on Intel x86_64).
+# Reproducible local setup for Laya on macOS (Apple Silicon arm64 and Intel x86_64).
 #
-# Creates an isolated virtualenv, installs the only PyTorch release that still ships a
-# macOS Intel wheel, installs the newest transformers that runs on it, downloads the three
-# Laya checkpoints, and verifies the result with a real forward pass.
+# Creates an isolated virtualenv, installs platform-appropriate PyTorch + transformers
+# (current Apple Silicon MPS wheels on arm64; pinned torch 2.2.2 + numpy<2 on Intel x86_64),
+# downloads the three Laya checkpoints, and verifies the result with a real forward pass.
 #
 # Usage:   ./setup_laya_macos.sh [--skip-models] [--skip-verify]   (or ./setup_laya.sh)
 # Idempotent: re-running only fixes what is missing.
@@ -48,18 +48,28 @@ fi
 "$VENV/bin/python" -m pip install --quiet --upgrade pip
 
 say "Dependencies"
-# torch: PyPI and download.pytorch.org both stopped publishing macOS x86_64 wheels after
-# 2.2.2, so this is the newest PyTorch this CPU can run from a wheel.
-# numpy: torch 2.2.2 was compiled against NumPy 1.x and fails to initialise under NumPy 2.
-# transformers: 4.57.x is the last 4.x line (5.x requires torch>=2.4, unavailable here) and
-# the oldest line that reads both the ModernBERT and mmBERT checkpoints.
-# huggingface_hub is capped <1.0 by transformers 4.x.
-"$VENV/bin/python" -m pip install \
-  "numpy<2" \
-  "torch==2.2.2" \
-  "transformers==4.57.6" \
-  "safetensors>=0.4.0" \
-  "huggingface_hub>=0.34.0,<1.0"
+ARCH="$(uname -m)"
+if [ "$ARCH" = "arm64" ]; then
+  # Apple Silicon (M1-M5): current PyTorch wheels ship full Metal (MPS) acceleration,
+  # Python 3.10-3.13+ support, NumPy 2, and transformers 5.x (native ModernBERT/mmBERT RoPE).
+  "$VENV/bin/python" -m pip install \
+    "torch>=2.4.0" \
+    "transformers>=4.48.0" \
+    "safetensors>=0.4.0" \
+    "huggingface_hub>=0.34.0" \
+    "numpy>=1.26.0" \
+    "orjson>=3.10.0"
+else
+  # Intel macOS (x86_64): PyPI and download.pytorch.org stopped publishing macOS x86_64 wheels
+  # after 2.2.2, which was compiled against NumPy 1.x; transformers 4.57.x is the newest 4.x
+  # line that reads both ModernBERT and mmBERT on torch 2.2.2.
+  "$VENV/bin/python" -m pip install \
+    "numpy<2" \
+    "torch==2.2.2" \
+    "transformers==4.57.6" \
+    "safetensors>=0.4.0" \
+    "huggingface_hub>=0.34.0,<1.0"
+fi
 
 say "Installing the laya package (editable)"
 "$VENV/bin/python" -m pip install --quiet -e "$ROOT"

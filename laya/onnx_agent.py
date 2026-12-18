@@ -224,13 +224,18 @@ class ONNXAgent(HookRegistry):
         tok_dir = os.path.join(model_dir, "tokenizer")
         self.tok = AutoTokenizer.from_pretrained(tok_dir if os.path.exists(tok_dir) else self.cfg.get("encoder"))
 
-        # Initialize ONNX Runtime Session (auto-detect GPU if available)
+        # Initialize ONNX Runtime Session (auto-detect GPU if available).
+        # CoreMLExecutionProvider on macOS is opt-in via LAYA_ONNX_COREML=1 because current ORT
+        # CoreML partitioning can reject dynamic-axis ModernBERT graphs; when enabled it falls
+        # back cleanly to CPUExecutionProvider on init failure.
         available = ort.get_available_providers()
-        providers = (
-            ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            if "CUDAExecutionProvider" in available
-            else ["CPUExecutionProvider"]
-        )
+        use_coreml = os.environ.get("LAYA_ONNX_COREML", "").strip().lower() in ("1", "true", "yes")
+        if "CUDAExecutionProvider" in available:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        elif use_coreml and "CoreMLExecutionProvider" in available:
+            providers = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        else:
+            providers = ["CPUExecutionProvider"]
         # Enable ONNX Runtime's full graph optimization (operator fusion, constant folding).
         # It is functionally neutral and free at inference time; without it ORT runs the
         # unoptimized graph. Measured ~1.45x on CPU / ~1.75x on GPU vs eager torch with it on.
@@ -240,12 +245,12 @@ class ONNXAgent(HookRegistry):
             self.session = ort.InferenceSession(onnx_path, sess_options=so, providers=providers)
         except Exception:
             # A provider can be listed by onnxruntime yet still fail to initialize
-            # (missing CUDA libraries, unsupported driver, mismatched DLLs).  Keep
-            # the CPU runtime usable instead of making model construction fail.
+            # (missing CUDA libraries, unsupported driver, mismatched DLLs, CoreML dynamic axis).
+            # Keep the CPU runtime usable instead of making model construction fail.
             if providers == ["CPUExecutionProvider"]:
                 raise
             warnings.warn(
-                "laya ONNX: CUDAExecutionProvider initialization failed; falling back to CPUExecutionProvider.",
+                f"laya ONNX: {providers[0]} initialization failed; falling back to CPUExecutionProvider.",
                 RuntimeWarning, stacklevel=2,
             )
             self.session = ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])

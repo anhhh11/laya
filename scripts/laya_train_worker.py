@@ -104,10 +104,15 @@ class DatasetValidationError(ValueError):
 # ---------------------------------------------------------------------------
 
 def select_device(device_spec: str = "auto") -> torch.device:
-    """Resolve `auto`, `cuda`, `cuda:<idx>`, or `cpu` without polluting unused GPUs."""
+    """Resolve `auto`, `cuda`, `cuda:<idx>`, `mps`, or `cpu` without polluting unused GPUs."""
     spec = (device_spec or "auto").strip().lower()
     if spec == "cpu":
         return torch.device("cpu")
+
+    if spec in ("mps", "metal"):
+        if not (getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()):
+            raise RuntimeError(f"Requested device '{device_spec}' but Apple MPS is not available.")
+        return torch.device("mps")
 
     if spec.startswith("cuda:"):
         if not torch.cuda.is_available():
@@ -124,6 +129,8 @@ def select_device(device_spec: str = "auto") -> torch.device:
     if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
         if spec == "cuda":
             raise RuntimeError("Requested '--device cuda' but CUDA is not available.")
+        if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            return torch.device("mps")
         return torch.device("cpu")
 
     count = torch.cuda.device_count()
@@ -1948,7 +1955,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dataset", required=True, help="Path to UTF-8/UTF-8-BOM CSV or JSONL dataset")
     p.add_argument("--questions-json", default=None, help="Optional path to shared questions JSON schema")
     p.add_argument("--mode", choices=MODES, default="lora+calibrate", help="Training/calibration mode")
-    p.add_argument("--device", default="auto", help="auto | cuda:0 | cuda:1 | cpu")
+    p.add_argument("--device", default="auto", help="auto | cuda:0 | cuda:1 | mps | cpu")
     p.add_argument("--output-dir", required=True, help="Output directory for LoRA adapter or checkpoint")
     p.add_argument("--adapter-name", default="adapter", help="Adapter or fine-tuned checkpoint name")
     p.add_argument("--rank", type=int, default=8, help="LoRA rank r (default: 8)")
@@ -2255,7 +2262,11 @@ def run_worker(args: argparse.Namespace, emit: Callable[[Dict[str, Any]], None])
     peak_vram_mb = (
         round(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0), 2)
         if device.type == "cuda"
-        else 0.0
+        else (
+            round(torch.mps.current_allocated_memory() / (1024.0 * 1024.0), 2)
+            if device.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "current_allocated_memory")
+            else 0.0
+        )
     )
     elapsed_sec = round(time.perf_counter() - t0, 3)
 
