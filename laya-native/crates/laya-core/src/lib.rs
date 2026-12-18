@@ -29,7 +29,7 @@ pub use config::{
 pub use error::{LayaError, Result};
 pub use hardware::{
     CudaDeviceSummary, HardwareReport, SimdTier, detect_simd_tier, pin_current_thread_to_cpus,
-    probe_hardware,
+    probe_hardware, system_memory_pressure_level,
 };
 pub use lang::{LanguageDetection, RouteDecision, normalise_builtin_model, route_request};
 pub use lora::{

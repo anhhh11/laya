@@ -159,6 +159,9 @@ pub struct ServeArgs {
     /// Auto-unload checkpoints idle for >= N seconds (0 = disabled)
     #[arg(long, env = "LAYA_IDLE_UNLOAD_SECS", default_value_t = 0)]
     pub idle_unload_secs: u64,
+    /// Auto-unload checkpoints only when OS VM memory pressure hits Warn (>=10s idle) or Critical (immediate)
+    #[arg(long, env = "LAYA_UNLOAD_ON_MEMORY_PRESSURE", default_value_t = false)]
+    pub unload_on_memory_pressure: bool,
     #[arg(long, env = "LAYA_MICROBATCH_MS", default_value_t = 1.5)]
     pub microbatch_ms: f64,
     #[arg(long, env = "LAYA_MAX_BATCH", default_value_t = 16)]
@@ -451,6 +454,7 @@ pub fn run_doctor(args: &DoctorArgs) -> Result<Value> {
         "total_ram_mb": host.hardware.total_ram_bytes / (1024 * 1024),
         "available_ram_mb": host.hardware.available_ram_bytes / (1024 * 1024),
         "cuda_devices": host.hardware.cuda_devices,
+        "metal_devices": host.metal_devices,
         "wgpu_adapters": host.wgpu_adapters,
         "available_backends": host.available_backends,
         "recommended": {
@@ -508,6 +512,14 @@ pub fn run_doctor(args: &DoctorArgs) -> Result<Value> {
                     g.compute_capability.0,
                     g.compute_capability.1,
                     g.total_vram_bytes / (1024 * 1024)
+                );
+            }
+        }
+        if !host.metal_devices.is_empty() {
+            for m in &host.metal_devices {
+                println!(
+                    "Metal GPU {} : {} (unified={}, max_ws={} MB)",
+                    m.index, m.name, m.unified_memory, m.recommended_max_working_set_mb
                 );
             }
         }
@@ -586,6 +598,9 @@ pub fn run_benchmark(args: &BenchmarkArgs) -> Result<Value> {
                 if cfg!(feature = "cuda") {
                     list.push(format!("cuda:{}", g.index));
                 }
+            }
+            if !host.metal_devices.is_empty() && cfg!(all(feature = "metal", target_os = "macos")) {
+                list.push("metal".to_string());
             }
             if !host.wgpu_adapters.is_empty() && cfg!(feature = "wgpu") {
                 list.push("webgpu".to_string());
@@ -991,6 +1006,7 @@ pub async fn run_predict(args: &PredictArgs) -> Result<Value> {
         lazy_auto_load: true,
         max_loaded: 2,
         idle_unload_secs: 0,
+        unload_on_memory_pressure: false,
         question_cache_size: 256,
         default_model,
         auto_task_detection: false,
@@ -1089,6 +1105,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         lazy_auto_load: args.lazy_auto_load,
         max_loaded: args.max_loaded,
         idle_unload_secs: args.idle_unload_secs,
+        unload_on_memory_pressure: args.unload_on_memory_pressure,
         question_cache_size: args.question_cache_size,
         default_model: effective_default_model,
         auto_task_detection: args.auto_task_detection,
@@ -1406,6 +1423,7 @@ pub async fn run_mcp(args: McpArgs) -> Result<()> {
         lazy_auto_load: true,
         max_loaded: 3,
         idle_unload_secs: 0,
+        unload_on_memory_pressure: false,
         question_cache_size: 2048,
         default_model: "multilingual".into(),
         auto_task_detection: false,
@@ -1533,6 +1551,7 @@ mod tier2_auto_tests {
                 available_ram_bytes: 4 * 1024 * 1024 * 1024,
                 cuda_devices: vec![],
             },
+            metal_devices: vec![],
             wgpu_adapters: vec![],
             available_backends: vec![rec_dev.to_string()],
             recommended_device: rec_dev.to_string(),

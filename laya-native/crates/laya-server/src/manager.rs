@@ -185,6 +185,7 @@ pub struct ManagerConfig {
     pub lazy_auto_load: bool,
     pub max_loaded: usize,
     pub idle_unload_secs: u64,
+    pub unload_on_memory_pressure: bool,
     pub question_cache_size: usize,
     pub default_model: String,
     pub auto_task_detection: bool,
@@ -204,6 +205,7 @@ impl Default for ManagerConfig {
             lazy_auto_load: true,
             max_loaded: 3,
             idle_unload_secs: 0,
+            unload_on_memory_pressure: false,
             question_cache_size: 4096,
             default_model: "multilingual".into(),
             auto_task_detection: false,
@@ -346,18 +348,45 @@ impl ModelManager {
 
     fn spawn_idle_reaper_if_enabled(self: &Arc<Self>) {
         let idle_limit = self.cfg.idle_unload_secs;
-        if idle_limit == 0 {
+        let watch_pressure = self.cfg.unload_on_memory_pressure;
+        if idle_limit == 0 && !watch_pressure {
             return;
         }
         let weak = Arc::downgrade(self);
-        let interval = Duration::from_secs((idle_limit / 4).clamp(1, 5));
+        let interval = if idle_limit > 0 {
+            Duration::from_secs((idle_limit / 4).clamp(1, 5))
+        } else {
+            Duration::from_secs(3)
+        };
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
                 let Some(mgr) = weak.upgrade() else {
                     break;
                 };
-                mgr.reap_idle_models(idle_limit as f64).await;
+                if idle_limit > 0 {
+                    mgr.reap_idle_models(idle_limit as f64).await;
+                }
+                if watch_pressure {
+                    let level = laya_core::system_memory_pressure_level();
+                    if level >= 4 {
+                        let evicted = mgr.reap_idle_models(0.0).await;
+                        if !evicted.is_empty() {
+                            eprintln!(
+                                "[laya-server] high memory pressure (CRITICAL, level={level}): unloaded {:?}",
+                                evicted
+                            );
+                        }
+                    } else if level >= 2 {
+                        let evicted = mgr.reap_idle_models(10.0).await;
+                        if !evicted.is_empty() {
+                            eprintln!(
+                                "[laya-server] elevated memory pressure (WARN, level={level}): unloaded idle {:?}",
+                                evicted
+                            );
+                        }
+                    }
+                }
             }
         });
     }
@@ -1002,6 +1031,13 @@ impl ModelManager {
         out.insert("cpu_fallbacks".into(), Value::Object(fallbacks));
         if self.cfg.idle_unload_secs > 0 {
             out.insert("idle_unload_seconds".into(), json!(self.cfg.idle_unload_secs));
+        }
+        if self.cfg.unload_on_memory_pressure {
+            out.insert("unload_on_memory_pressure".into(), json!(true));
+            out.insert(
+                "memory_pressure_level".into(),
+                json!(laya_core::system_memory_pressure_level()),
+            );
         }
         Value::Object(out)
     }

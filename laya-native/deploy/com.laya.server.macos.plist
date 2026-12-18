@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.laya.server</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/laya/bin/laya-server</string>
+        <string>serve</string>
+        <string>--models-dir</string>
+        <string>/opt/laya/models</string>
+        <string>--loras-dir</string>
+        <string>/opt/laya/loras</string>
+        <string>--host</string>
+        <string>0.0.0.0</string>
+        <string>--port</string>
+        <string>7885</string>
+        <string>--device</string>
+        <string>auto</string>
+        <string>--preload</string>
+        <string>none</string>
+        <string>--lazy-auto-load=true</string>
+        <string>--idle-unload-secs</string>
+        <string>0</string>
+        <string>--unload-on-memory-pressure</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/opt/laya</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>StandardOutPath</key>
+    <string>/opt/laya/logs/laya-server.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/opt/laya/logs/laya-server.err.log</string>
+</dict>
+</plist>

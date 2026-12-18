@@ -1172,6 +1172,10 @@ impl WgpuBackend {
             } else {
                 (1, true)
             }
+        } else if cfg!(target_os = "macos") {
+            // Apple Metal on macOS has no 2s mobile watchdog; submit the full forward in one
+            // command buffer to eliminate inter-chunk commit bubbles.
+            (usize::MAX, false)
         } else if m_rows <= 96 {
             (usize::MAX, false)
         } else if m_rows < 512 {

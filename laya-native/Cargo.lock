@@ -1330,6 +1330,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "laya-metal"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "laya-core",
+ "metal",
+ "objc",
+ "serde",
+]
+
+[[package]]
 name = "laya-server"
 version = "0.1.0"
 dependencies = [
@@ -1345,6 +1357,7 @@ dependencies = [
  "laya-core",
  "laya-cpu",
  "laya-cuda",
+ "laya-metal",
  "laya-wgpu",
  "reqwest",
  "serde",

@@ -4,6 +4,7 @@ members = [
     "crates/laya-core",
     "crates/laya-cpu",
     "crates/laya-cuda",
+    "crates/laya-metal",
     "crates/laya-wgpu",
     "crates/laya-wasm",
     "crates/laya-server",

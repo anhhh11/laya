@@ -17,6 +17,7 @@ fn supported_test_tiers() -> Vec<SimdTier> {
         SimdTier::AvxVnni,
         SimdTier::Avx2Fma,
         SimdTier::Sse42,
+        SimdTier::Arm64I8mm,
         SimdTier::Arm64DotProd,
         SimdTier::Arm64Neon,
         SimdTier::WasmSimd128,

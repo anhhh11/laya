@@ -14,9 +14,10 @@ name = "laya-server"
 path = "src/main.rs"
 
 [features]
-default = ["cpu", "wgpu", "embed-playground"]
+default = ["cpu", "wgpu", "metal", "embed-playground"]
 cpu = ["dep:laya-cpu"]
 wgpu = ["dep:laya-wgpu"]
+metal = ["dep:laya-metal"]
 cuda = ["dep:laya-cuda"]
 embed-playground = []
 download = ["dep:ureq"]
@@ -34,6 +35,7 @@ indexmap = "2"
 laya-core = { path = "../laya-core" }
 laya-cpu = { path = "../laya-cpu", optional = true }
 laya-cuda = { path = "../laya-cuda", optional = true }
+laya-metal = { path = "../laya-metal", optional = true }
 laya-wgpu = { path = "../laya-wgpu", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }

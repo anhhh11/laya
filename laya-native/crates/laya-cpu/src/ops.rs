@@ -11,6 +11,34 @@ use laya_core::{
     QuantQ8_0, QuantW8A16, Result, ScorerWeights, SimdTier, gelu_erf_f32,
 };
 
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn cblas_sgemm(
+        order: i32,
+        trans_a: i32,
+        trans_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
+
+#[cfg(target_os = "macos")]
+const CBLAS_ROW_MAJOR: i32 = 101;
+#[cfg(target_os = "macos")]
+const CBLAS_NO_TRANS: i32 = 111;
+#[cfg(target_os = "macos")]
+const CBLAS_TRANS: i32 = 112;
+
 #[derive(Clone)]
 pub enum CpuWeight {
     Q8_0(QuantQ8_0),
@@ -104,6 +132,55 @@ impl CpuWeight {
         let cols = self.cols();
         debug_assert!(x.len() >= m_rows * cols);
         debug_assert!(out.len() >= m_rows * out_cols);
+
+        // On macOS (Apple Silicon SME2/AMX), Accelerate's cblas_sgemm runs FP32 GEMM directly on
+        // the matrix coprocessor (~2+ TFLOPS on M4) without Rayon thread-pool overhead.
+        #[cfg(target_os = "macos")]
+        if let Self::Fp32 { data, .. } = self {
+            unsafe {
+                cblas_sgemm(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    m_rows as i32,
+                    out_cols as i32,
+                    cols as i32,
+                    1.0,
+                    x.as_ptr(),
+                    cols as i32,
+                    data.as_ptr().add(n_start * cols),
+                    cols as i32,
+                    0.0,
+                    out.as_mut_ptr(),
+                    out_cols as i32,
+                );
+            }
+            if bias.is_some() || relu {
+                for r in 0..m_rows {
+                    let row = &mut out[r * out_cols..(r + 1) * out_cols];
+                    if let Some(b) = bias {
+                        let b_slice = &b[n_start..n_end];
+                        if relu {
+                            for (o, &bv) in row.iter_mut().zip(b_slice.iter()) {
+                                let v = *o + bv;
+                                *o = if v > 0.0 { v } else { 0.0 };
+                            }
+                        } else {
+                            for (o, &bv) in row.iter_mut().zip(b_slice.iter()) {
+                                *o += bv;
+                            }
+                        }
+                    } else if relu {
+                        for o in row.iter_mut() {
+                            if *o < 0.0 {
+                                *o = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
 
         if self.needs_q8_act() {
             quantize_activations_parallel(x, m_rows, cols, act_buf, pool, tier);

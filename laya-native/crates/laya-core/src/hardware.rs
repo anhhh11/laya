@@ -8,6 +8,7 @@ pub enum SimdTier {
     AvxVnni,
     Avx2Fma,
     Sse42,
+    Arm64I8mm,
     Arm64DotProd,
     Arm64Neon,
     WasmSimd128,
@@ -20,6 +21,7 @@ impl SimdTier {
             Self::AvxVnni => "x86_64 AVX-VNNI + AVX2 + FMA",
             Self::Avx2Fma => "x86_64 AVX2 + FMA + F16C",
             Self::Sse42 => "x86_64 SSE4.2 / SSSE3 (portable baseline)",
+            Self::Arm64I8mm => "ARM64 NEON + DotProd + I8MM (smmla)",
             Self::Arm64DotProd => "ARM64 NEON + DotProd (sdot)",
             Self::Arm64Neon => "ARM64 NEON",
             Self::WasmSimd128 => "WASM simd128",
@@ -72,6 +74,11 @@ pub fn detect_simd_tier() -> SimdTier {
 
     #[cfg(target_arch = "aarch64")]
     {
+        if std::arch::is_aarch64_feature_detected!("i8mm")
+            && std::arch::is_aarch64_feature_detected!("dotprod")
+        {
+            return SimdTier::Arm64I8mm;
+        }
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             return SimdTier::Arm64DotProd;
         }
@@ -165,8 +172,79 @@ pub fn probe_hardware() -> HardwareReport {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_sysctl_string(name: &str) -> Option<String> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut len: libc::size_t = 0;
+    unsafe {
+        if libc::sysctlbyname(
+            cname.as_ptr(),
+            core::ptr::null_mut(),
+            &mut len,
+            core::ptr::null_mut(),
+            0,
+        ) != 0
+            || len == 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        if libc::sysctlbyname(
+            cname.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+            core::ptr::null_mut(),
+            0,
+        ) != 0
+        {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let s = String::from_utf8_lossy(&buf).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sysctl_u64(name: &str) -> Option<u64> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut val64: u64 = 0;
+    let mut len: libc::size_t = core::mem::size_of::<u64>();
+    unsafe {
+        if libc::sysctlbyname(
+            cname.as_ptr(),
+            &mut val64 as *mut u64 as *mut libc::c_void,
+            &mut len,
+            core::ptr::null_mut(),
+            0,
+        ) == 0
+        {
+            if len == 4 {
+                return Some((val64 as u32) as u64);
+            }
+            return Some(val64);
+        }
+    }
+    None
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn detect_cpu_model_native() -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(brand) = macos_sysctl_string("machdep.cpu.brand_string") {
+        if let (Some(p), Some(e)) = (
+            macos_sysctl_u64("hw.perflevel0.physicalcpu"),
+            macos_sysctl_u64("hw.perflevel1.physicalcpu"),
+        ) && p > 0
+            && e > 0
+        {
+            return format!("{brand} ({p}P+{e}E)");
+        }
+        return brand;
+    }
+
     if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
         for key in ["model name", "Hardware", "Processor", "uarch"] {
             for line in cpuinfo.lines() {
@@ -184,6 +262,21 @@ fn detect_cpu_model_native() -> String {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn detect_core_topology_native(logical_cores: usize) -> (usize, Vec<usize>) {
+    #[cfg(target_os = "macos")]
+    {
+        // On Apple Silicon, all physical cores (P + E) have no SMT and Rayon work-stealing
+        // scales cleanly across both clusters (measured +45% on M4 long_x3/batch16x3 vs P-only).
+        // On Intel macOS with Hyper-Threading, hw.physicalcpu avoids SMT oversubscription.
+        let phys = macos_sysctl_u64("hw.physicalcpu")
+            .map(|n| n as usize)
+            .filter(|&n| n > 0)
+            .unwrap_or(logical_cores)
+            .min(logical_cores.max(1));
+        return (phys, (0..phys).collect());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
     use std::collections::HashSet;
 
     let mut phys_pairs: HashSet<(usize, usize)> = HashSet::new();
@@ -259,25 +352,57 @@ fn detect_core_topology_native(logical_cores: usize) -> (usize, Vec<usize>) {
 
     let all: Vec<usize> = (0..logical_cores).collect();
     (logical_cores, all)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn detect_memory_bytes_native() -> (u64, u64) {
-    let mut total_kb = 0u64;
-    let mut avail_kb = 0u64;
-    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-        for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                total_kb = parse_kb(rest);
-            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                avail_kb = parse_kb(rest);
+    #[cfg(target_os = "macos")]
+    {
+        let total = macos_sysctl_u64("hw.memsize").unwrap_or(0);
+        let page_size = macos_sysctl_u64("hw.pagesize").unwrap_or(16384);
+        let mut avail = total;
+        unsafe {
+            #[allow(deprecated)]
+            let host = libc::mach_host_self();
+            let mut stats: libc::vm_statistics64 = core::mem::zeroed();
+            let mut count = (core::mem::size_of::<libc::vm_statistics64>()
+                / core::mem::size_of::<libc::integer_t>())
+                as libc::mach_msg_type_number_t;
+            let kr = libc::host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                (&mut stats as *mut libc::vm_statistics64) as libc::host_info64_t,
+                &mut count,
+            );
+            if kr == libc::KERN_SUCCESS {
+                let reclaimable_pages = (stats.free_count as u64)
+                    .saturating_add(stats.inactive_count as u64)
+                    .saturating_add(stats.purgeable_count as u64);
+                avail = reclaimable_pages.saturating_mul(page_size).min(total);
             }
         }
+        return (total, avail);
     }
-    (total_kb * 1024, avail_kb * 1024)
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut total_kb = 0u64;
+        let mut avail_kb = 0u64;
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    total_kb = parse_kb(rest);
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    avail_kb = parse_kb(rest);
+                }
+            }
+        }
+        (total_kb * 1024, avail_kb * 1024)
+    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
 fn parse_kb(s: &str) -> u64 {
     s.split_whitespace()
         .next()
@@ -285,8 +410,9 @@ fn parse_kb(s: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Pin the calling OS worker thread to `cpu_ids` on Linux/Android (`sched_setaffinity`), e.g. to
-/// keep ARM64 Big.LITTLE inference strictly on Cortex-A76 performance cores (`cpu4..7`).
+/// Pin the calling OS worker thread to `cpu_ids` on Linux/Android (`sched_setaffinity`), or raise
+/// thread QoS to `QOS_CLASS_USER_INTERACTIVE` on macOS so Apple Silicon schedules inference work
+/// onto Performance cores first.
 pub fn pin_current_thread_to_cpus(cpu_ids: &[usize]) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -310,10 +436,57 @@ pub fn pin_current_thread_to_cpus(cpu_ids: &[usize]) -> bool {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cpu_ids;
+        unsafe {
+            // QOS_CLASS_USER_INTERACTIVE = 0x21 steers Apple Silicon scheduler to P-cores first.
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
+                == 0
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     {
         let _ = cpu_ids;
         false
+    }
+}
+
+/// Query host VM memory pressure level:
+/// - `1` = Normal
+/// - `2` = Warn (elevated pressure)
+/// - `4` = Critical (high pressure — unload idle GPU/unified-memory checkpoints immediately)
+///
+/// On macOS, reads `kern.memorystatus_vm_pressure_level` directly from XNU.
+/// On Linux/Android, derives pressure from `MemAvailable / MemTotal` (<15% Warn, <8% Critical).
+pub fn system_memory_pressure_level() -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        macos_sysctl_u64("kern.memorystatus_vm_pressure_level")
+            .map(|v| v as u32)
+            .unwrap_or(1)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let (total, avail) = detect_memory_bytes_native();
+        if total == 0 {
+            return 1;
+        }
+        let pct_free = (avail.saturating_mul(100)) / total;
+        if pct_free < 8 {
+            4
+        } else if pct_free < 15 {
+            2
+        } else {
+            1
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    {
+        1
     }
 }
 

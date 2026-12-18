@@ -39,6 +39,14 @@ pub fn is_tier_supported_on_host(tier: SimdTier) -> bool {
         SimdTier::Sse42 => false,
 
         #[cfg(target_arch = "aarch64")]
+        SimdTier::Arm64I8mm => {
+            std::arch::is_aarch64_feature_detected!("i8mm")
+                && std::arch::is_aarch64_feature_detected!("dotprod")
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        SimdTier::Arm64I8mm => false,
+
+        #[cfg(target_arch = "aarch64")]
         SimdTier::Arm64DotProd => std::arch::is_aarch64_feature_detected!("dotprod"),
         #[cfg(not(target_arch = "aarch64"))]
         SimdTier::Arm64DotProd => false,
@@ -116,7 +124,7 @@ pub fn quantize_act_row_q8(
                 quantize_row_q8_sse42(src, dst_q, dst_s, dst_sum, full_blocks);
             },
             #[cfg(target_arch = "aarch64")]
-            SimdTier::Arm64DotProd | SimdTier::Arm64Neon => unsafe {
+            SimdTier::Arm64I8mm | SimdTier::Arm64DotProd | SimdTier::Arm64Neon => unsafe {
                 quantize_row_q8_neon(src, dst_q, dst_s, dst_sum, full_blocks);
             },
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -506,6 +514,13 @@ pub fn gemm_q8_0_range(
         #[cfg(target_arch = "x86_64")]
         SimdTier::Sse42 if is_tier_supported_on_host(tier) => unsafe {
             gemm_q8_0_sse42(
+                act, m_start, m_rows, w_qs, w_scales, blocks_per_row, bias, relu,
+                n_start, n_end, out, out_stride, out_col_offset,
+            );
+        },
+        #[cfg(target_arch = "aarch64")]
+        SimdTier::Arm64I8mm if is_tier_supported_on_host(tier) => unsafe {
+            gemm_q8_0_arm_i8mm(
                 act, m_start, m_rows, w_qs, w_scales, blocks_per_row, bias, relu,
                 n_start, n_end, out, out_stride, out_col_offset,
             );
@@ -968,6 +983,234 @@ unsafe fn gemm_q8_0_sse42(
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,i8mm")]
+#[inline]
+unsafe fn smmla_block32(
+    x0_lo: core::arch::aarch64::int8x16_t,
+    x0_hi: core::arch::aarch64::int8x16_t,
+    x1_lo: core::arch::aarch64::int8x16_t,
+    x1_hi: core::arch::aarch64::int8x16_t,
+    w0_lo: core::arch::aarch64::int8x16_t,
+    w0_hi: core::arch::aarch64::int8x16_t,
+    w1_lo: core::arch::aarch64::int8x16_t,
+    w1_hi: core::arch::aarch64::int8x16_t,
+) -> core::arch::aarch64::int32x4_t {
+    use core::arch::aarch64::*;
+    unsafe {
+        let xa0 = vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(x0_lo), vreinterpretq_s64_s8(x1_lo)));
+        let xa1 = vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(x0_lo), vreinterpretq_s64_s8(x1_lo)));
+        let xa2 = vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(x0_hi), vreinterpretq_s64_s8(x1_hi)));
+        let xa3 = vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(x0_hi), vreinterpretq_s64_s8(x1_hi)));
+
+        let wb0 = vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0_lo), vreinterpretq_s64_s8(w1_lo)));
+        let wb1 = vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0_lo), vreinterpretq_s64_s8(w1_lo)));
+        let wb2 = vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0_hi), vreinterpretq_s64_s8(w1_hi)));
+        let wb3 = vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0_hi), vreinterpretq_s64_s8(w1_hi)));
+
+        let mut acc = vdupq_n_s32(0);
+        core::arch::asm!(
+            "smmla {acc:v}.4s, {x0:v}.16b, {w0:v}.16b",
+            "smmla {acc:v}.4s, {x1:v}.16b, {w1:v}.16b",
+            "smmla {acc:v}.4s, {x2:v}.16b, {w2:v}.16b",
+            "smmla {acc:v}.4s, {x3:v}.16b, {w3:v}.16b",
+            acc = inout(vreg) acc,
+            x0 = in(vreg) xa0,
+            x1 = in(vreg) xa1,
+            x2 = in(vreg) xa2,
+            x3 = in(vreg) xa3,
+            w0 = in(vreg) wb0,
+            w1 = in(vreg) wb1,
+            w2 = in(vreg) wb2,
+            w3 = in(vreg) wb3,
+            options(pure, nomem, nostack)
+        );
+        acc
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod,i8mm")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_q8_0_arm_i8mm(
+    act: &Q8ActBuffer,
+    m_start: usize,
+    m_rows: usize,
+    w_qs: &[i8],
+    w_scales: &[f32],
+    blocks_per_row: usize,
+    bias: Option<&[f32]>,
+    relu: bool,
+    n_start: usize,
+    n_end: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_col_offset: usize,
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let row_q_stride = blocks_per_row * Q_BLOCK;
+        const M_TILE: usize = 256;
+
+        // ARMv8.6 I8MM (Apple M2/M3/M4/M5): MR=4 x NR=4 tile (16 outputs) in just 4 float32x4 accumulators!
+        for m_tile in (0..m_rows).step_by(M_TILE) {
+            let m_tile_end = (m_tile + M_TILE).min(m_rows);
+            let mut n = n_start;
+
+            while n + 4 <= n_end {
+                let wq0 = w_qs.as_ptr().add(n * row_q_stride);
+                let wq1 = wq0.add(row_q_stride);
+                let wq2 = wq1.add(row_q_stride);
+                let wq3 = wq2.add(row_q_stride);
+                let ws0 = w_scales.as_ptr().add(n * blocks_per_row);
+                let ws1 = ws0.add(blocks_per_row);
+                let ws2 = ws1.add(blocks_per_row);
+                let ws3 = ws2.add(blocks_per_row);
+
+                let mut ml = m_tile;
+                while ml + 4 <= m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq0 = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xq1 = xq0.add(row_q_stride);
+                    let xq2 = xq1.add(row_q_stride);
+                    let xq3 = xq2.add(row_q_stride);
+                    let xs0 = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let xs1 = xs0.add(blocks_per_row);
+                    let xs2 = xs1.add(blocks_per_row);
+                    let xs3 = xs2.add(blocks_per_row);
+
+                    let mut c00 = vdupq_n_f32(0.0); // rows (0,1) x cols (0,1)
+                    let mut c01 = vdupq_n_f32(0.0); // rows (0,1) x cols (2,3)
+                    let mut c10 = vdupq_n_f32(0.0); // rows (2,3) x cols (0,1)
+                    let mut c11 = vdupq_n_f32(0.0); // rows (2,3) x cols (2,3)
+
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+
+                        // Pre-transpose two pairs of weight rows once across all 4 activation rows
+                        let w0_lo = vld1q_s8(wq0.add(q_off));
+                        let w0_hi = vld1q_s8(wq0.add(q_off + 16));
+                        let w1_lo = vld1q_s8(wq1.add(q_off));
+                        let w1_hi = vld1q_s8(wq1.add(q_off + 16));
+                        let w2_lo = vld1q_s8(wq2.add(q_off));
+                        let w2_hi = vld1q_s8(wq2.add(q_off + 16));
+                        let w3_lo = vld1q_s8(wq3.add(q_off));
+                        let w3_hi = vld1q_s8(wq3.add(q_off + 16));
+
+                        let x0_lo = vld1q_s8(xq0.add(q_off));
+                        let x0_hi = vld1q_s8(xq0.add(q_off + 16));
+                        let x1_lo = vld1q_s8(xq1.add(q_off));
+                        let x1_hi = vld1q_s8(xq1.add(q_off + 16));
+                        let x2_lo = vld1q_s8(xq2.add(q_off));
+                        let x2_hi = vld1q_s8(xq2.add(q_off + 16));
+                        let x3_lo = vld1q_s8(xq3.add(q_off));
+                        let x3_hi = vld1q_s8(xq3.add(q_off + 16));
+
+                        let dw01 = vld1q_f32([*ws0.add(b), *ws1.add(b), *ws0.add(b), *ws1.add(b)].as_ptr());
+                        let dw23 = vld1q_f32([*ws2.add(b), *ws3.add(b), *ws2.add(b), *ws3.add(b)].as_ptr());
+                        let dx01 = vld1q_f32([*xs0.add(b), *xs0.add(b), *xs1.add(b), *xs1.add(b)].as_ptr());
+                        let dx23 = vld1q_f32([*xs2.add(b), *xs2.add(b), *xs3.add(b), *xs3.add(b)].as_ptr());
+
+                        let p00 = smmla_block32(x0_lo, x0_hi, x1_lo, x1_hi, w0_lo, w0_hi, w1_lo, w1_hi);
+                        let p01 = smmla_block32(x0_lo, x0_hi, x1_lo, x1_hi, w2_lo, w2_hi, w3_lo, w3_hi);
+                        let p10 = smmla_block32(x2_lo, x2_hi, x3_lo, x3_hi, w0_lo, w0_hi, w1_lo, w1_hi);
+                        let p11 = smmla_block32(x2_lo, x2_hi, x3_lo, x3_hi, w2_lo, w2_hi, w3_lo, w3_hi);
+
+                        c00 = vfmaq_f32(c00, vcvtq_f32_s32(p00), vmulq_f32(dx01, dw01));
+                        c01 = vfmaq_f32(c01, vcvtq_f32_s32(p01), vmulq_f32(dx01, dw23));
+                        c10 = vfmaq_f32(c10, vcvtq_f32_s32(p10), vmulq_f32(dx23, dw01));
+                        c11 = vfmaq_f32(c11, vcvtq_f32_s32(p11), vmulq_f32(dx23, dw23));
+                    }
+
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    let o1 = o0.add(out_stride);
+                    let o2 = o1.add(out_stride);
+                    let o3 = o2.add(out_stride);
+
+                    let mut v00 = [0.0f32; 4];
+                    let mut v01 = [0.0f32; 4];
+                    let mut v10 = [0.0f32; 4];
+                    let mut v11 = [0.0f32; 4];
+                    vst1q_f32(v00.as_mut_ptr(), c00);
+                    vst1q_f32(v01.as_mut_ptr(), c01);
+                    vst1q_f32(v10.as_mut_ptr(), c10);
+                    vst1q_f32(v11.as_mut_ptr(), c11);
+
+                    *o0 = finish_epilogue(v00[0], bias, n, relu);
+                    *o0.add(1) = finish_epilogue(v00[1], bias, n + 1, relu);
+                    *o0.add(2) = finish_epilogue(v01[0], bias, n + 2, relu);
+                    *o0.add(3) = finish_epilogue(v01[1], bias, n + 3, relu);
+
+                    *o1 = finish_epilogue(v00[2], bias, n, relu);
+                    *o1.add(1) = finish_epilogue(v00[3], bias, n + 1, relu);
+                    *o1.add(2) = finish_epilogue(v01[2], bias, n + 2, relu);
+                    *o1.add(3) = finish_epilogue(v01[3], bias, n + 3, relu);
+
+                    *o2 = finish_epilogue(v10[0], bias, n, relu);
+                    *o2.add(1) = finish_epilogue(v10[1], bias, n + 1, relu);
+                    *o2.add(2) = finish_epilogue(v11[0], bias, n + 2, relu);
+                    *o2.add(3) = finish_epilogue(v11[1], bias, n + 3, relu);
+
+                    *o3 = finish_epilogue(v10[2], bias, n, relu);
+                    *o3.add(1) = finish_epilogue(v10[3], bias, n + 1, relu);
+                    *o3.add(2) = finish_epilogue(v11[2], bias, n + 2, relu);
+                    *o3.add(3) = finish_epilogue(v11[3], bias, n + 3, relu);
+
+                    ml += 4;
+                }
+
+                // Remaining 1..3 rows for these 4 columns via sdot
+                while ml < m_tile_end {
+                    let m0 = m_start + ml;
+                    let xq0 = act.qs.as_ptr().add(m0 * row_q_stride);
+                    let xs0 = act.scales.as_ptr().add(m0 * blocks_per_row);
+                    let mut a0 = vdupq_n_f32(0.0);
+                    let mut a1 = vdupq_n_f32(0.0);
+                    let mut a2 = vdupq_n_f32(0.0);
+                    let mut a3 = vdupq_n_f32(0.0);
+                    for b in 0..blocks_per_row {
+                        let q_off = b * 32;
+                        let xl = vld1q_s8(xq0.add(q_off));
+                        let xh = vld1q_s8(xq0.add(q_off + 16));
+                        let dx = *xs0.add(b);
+                        a0 = vfmaq_n_f32(a0, vcvtq_f32_s32(sdot32(vld1q_s8(wq0.add(q_off)), vld1q_s8(wq0.add(q_off + 16)), xl, xh)), *ws0.add(b) * dx);
+                        a1 = vfmaq_n_f32(a1, vcvtq_f32_s32(sdot32(vld1q_s8(wq1.add(q_off)), vld1q_s8(wq1.add(q_off + 16)), xl, xh)), *ws1.add(b) * dx);
+                        a2 = vfmaq_n_f32(a2, vcvtq_f32_s32(sdot32(vld1q_s8(wq2.add(q_off)), vld1q_s8(wq2.add(q_off + 16)), xl, xh)), *ws2.add(b) * dx);
+                        a3 = vfmaq_n_f32(a3, vcvtq_f32_s32(sdot32(vld1q_s8(wq3.add(q_off)), vld1q_s8(wq3.add(q_off + 16)), xl, xh)), *ws3.add(b) * dx);
+                    }
+                    let col = n - out_col_offset;
+                    let o0 = out.as_mut_ptr().add(ml * out_stride + col);
+                    *o0 = finish_epilogue(vaddvq_f32(a0), bias, n, relu);
+                    *o0.add(1) = finish_epilogue(vaddvq_f32(a1), bias, n + 1, relu);
+                    *o0.add(2) = finish_epilogue(vaddvq_f32(a2), bias, n + 2, relu);
+                    *o0.add(3) = finish_epilogue(vaddvq_f32(a3), bias, n + 3, relu);
+                    ml += 1;
+                }
+                n += 4;
+            }
+
+            if n < n_end {
+                gemm_q8_0_arm_dotprod(
+                    act,
+                    m_start + m_tile,
+                    m_tile_end - m_tile,
+                    w_qs,
+                    w_scales,
+                    blocks_per_row,
+                    bias,
+                    relu,
+                    n,
+                    n_end,
+                    &mut out[m_tile * out_stride..],
+                    out_stride,
+                    out_col_offset,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 #[inline]
 unsafe fn sdot32(
@@ -1282,7 +1525,9 @@ pub fn gemm_q4_0_range(
             );
         },
         #[cfg(target_arch = "aarch64")]
-        SimdTier::Arm64DotProd if is_tier_supported_on_host(SimdTier::Arm64DotProd) => unsafe {
+        SimdTier::Arm64I8mm | SimdTier::Arm64DotProd
+            if is_tier_supported_on_host(SimdTier::Arm64DotProd) =>
+        unsafe {
             gemm_q4_0_arm_dotprod(
                 act, m_start, m_rows, w_packed, w_scales, blocks_per_row, bias, relu,
                 n_start, n_end, out, out_stride, out_col_offset,
@@ -2105,7 +2350,7 @@ pub fn dot_f32(a: &[f32], b: &[f32], tier: SimdTier) -> f32 {
             dot_f32_sse42(a.as_ptr(), b.as_ptr(), len)
         },
         #[cfg(target_arch = "aarch64")]
-        SimdTier::Arm64DotProd | SimdTier::Arm64Neon => unsafe {
+        SimdTier::Arm64I8mm | SimdTier::Arm64DotProd | SimdTier::Arm64Neon => unsafe {
             dot_f32_neon(a.as_ptr(), b.as_ptr(), len)
         },
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -2227,7 +2472,7 @@ pub fn axpy_f32(dst: &mut [f32], src: &[f32], alpha: f32, tier: SimdTier) {
             axpy_f32_sse42(dst.as_mut_ptr(), src.as_ptr(), alpha, len);
         },
         #[cfg(target_arch = "aarch64")]
-        SimdTier::Arm64DotProd | SimdTier::Arm64Neon => unsafe {
+        SimdTier::Arm64I8mm | SimdTier::Arm64DotProd | SimdTier::Arm64Neon => unsafe {
             axpy_f32_neon(dst.as_mut_ptr(), src.as_ptr(), alpha, len);
         },
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

@@ -23,8 +23,17 @@ pub struct WgpuDeviceSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetalDeviceInfo {
+    pub index: usize,
+    pub name: String,
+    pub unified_memory: bool,
+    pub recommended_max_working_set_mb: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostBackendsSummary {
     pub hardware: HardwareReport,
+    pub metal_devices: Vec<MetalDeviceInfo>,
     pub wgpu_adapters: Vec<WgpuDeviceSummary>,
     pub available_backends: Vec<String>,
     pub recommended_device: String,
@@ -46,8 +55,10 @@ fn host_cuda_usable(hw: &HardwareReport) -> bool {
 
 pub fn discover_host_backends() -> HostBackendsSummary {
     let hardware = probe_hardware();
+    let metal_devices = probe_metal_devices();
     let wgpu_adapters = probe_wgpu_devices();
     let has_cuda = host_cuda_usable(&hardware);
+    let has_metal = !metal_devices.is_empty() && cfg!(all(feature = "metal", target_os = "macos"));
     let has_any_wgpu = !wgpu_adapters.is_empty() && cfg!(feature = "wgpu");
     let has_hw_wgpu = wgpu_adapters.iter().any(|a| !a.is_software) && cfg!(feature = "wgpu");
 
@@ -55,23 +66,28 @@ pub fn discover_host_backends() -> HostBackendsSummary {
     if has_cuda {
         available_backends.push("cuda".to_string());
     }
+    if has_metal {
+        available_backends.push("metal".to_string());
+    }
     if has_any_wgpu {
         available_backends.push("webgpu".to_string());
     }
     available_backends.push("cpu".to_string());
-    if has_cuda || has_hw_wgpu {
+    if has_cuda || has_metal || has_hw_wgpu {
         available_backends.push("hybrid".to_string());
     }
 
-    let (recommended_device, recommended_quant) = select_recommended_device_and_quant(
+    let (recommended_device, recommended_quant) = select_recommended_device_and_quant_v2(
         has_cuda,
         hardware.cuda_devices.len(),
+        has_metal,
         has_hw_wgpu,
         cfg!(target_os = "android"),
     );
 
     HostBackendsSummary {
         hardware,
+        metal_devices,
         wgpu_adapters,
         available_backends,
         recommended_device,
@@ -82,6 +98,16 @@ pub fn discover_host_backends() -> HostBackendsSummary {
 pub fn select_recommended_device_and_quant(
     has_cuda: bool,
     cuda_device_count: usize,
+    has_hw_wgpu: bool,
+    is_android: bool,
+) -> (String, String) {
+    select_recommended_device_and_quant_v2(has_cuda, cuda_device_count, false, has_hw_wgpu, is_android)
+}
+
+pub fn select_recommended_device_and_quant_v2(
+    has_cuda: bool,
+    cuda_device_count: usize,
+    has_metal: bool,
     has_hw_wgpu: bool,
     is_android: bool,
 ) -> (String, String) {
@@ -96,6 +122,8 @@ pub fn select_recommended_device_and_quant(
         } else {
             ("cuda:0".to_string(), "fp16".to_string())
         }
+    } else if has_metal {
+        ("metal".to_string(), "fp16".to_string())
     } else if is_android {
         // On Android (e.g. 4x Cortex-A76 ARMv8.2 sdot = 369 ms, 137 MB RAM vs mobile Adreno WebGPU
         // = 1,055 ms, 350 MB), Multi-ISA NEON/sdot CPU is significantly faster and leaner; explicit
@@ -105,6 +133,25 @@ pub fn select_recommended_device_and_quant(
         ("webgpu".to_string(), "q8_0".to_string())
     } else {
         ("cpu".to_string(), "q8_0".to_string())
+    }
+}
+
+pub fn probe_metal_devices() -> Vec<MetalDeviceInfo> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        laya_metal::probe_metal_devices()
+            .into_iter()
+            .map(|d| MetalDeviceInfo {
+                index: d.index,
+                name: d.name,
+                unified_memory: d.unified_memory,
+                recommended_max_working_set_mb: d.recommended_max_working_set_bytes / (1024 * 1024),
+            })
+            .collect()
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        Vec::new()
     }
 }
 
@@ -171,6 +218,11 @@ pub fn instantiate_backend_slots(
             if let Ok(gpu_slot) = build_single_cuda_slot(cfg, weights, 0, gpu_q) {
                 slots.push(gpu_slot);
             }
+        } else if !host.metal_devices.is_empty() && cfg!(all(feature = "metal", target_os = "macos")) {
+            let gpu_q = resolve_quant_for("metal", quant);
+            if let Ok(metal_slot) = build_single_metal_slot(cfg, weights, gpu_q) {
+                slots.push(metal_slot);
+            }
         } else if !host.wgpu_adapters.is_empty() && cfg!(feature = "wgpu") {
             let gpu_q = resolve_quant_for("webgpu", quant);
             if let Ok(wgpu_slot) = build_single_wgpu_slot(cfg, weights, gpu_q) {
@@ -205,6 +257,11 @@ pub fn instantiate_backend_slots(
         return Ok(vec![build_single_cuda_slot(cfg, weights, idx, q)?]);
     }
 
+    if lower == "metal" || lower == "mps" {
+        let q = resolve_quant_for("metal", quant);
+        return Ok(vec![build_single_metal_slot(cfg, weights, q)?]);
+    }
+
     if lower == "webgpu" || lower == "wgpu" || lower == "vulkan" {
         let q = resolve_quant_for("webgpu", quant);
         return Ok(vec![build_single_wgpu_slot(cfg, weights, q)?]);
@@ -228,7 +285,7 @@ pub fn instantiate_backend_slots(
     }
 
     Err(LayaError::Config(format!(
-        "unknown device '{spec}' (expected auto, cuda, cuda:0,cuda:1, webgpu, cpu, or hybrid)"
+        "unknown device '{spec}' (expected auto, cuda, cuda:0,cuda:1, metal, webgpu, cpu, or hybrid)"
     )))
 }
 
@@ -237,8 +294,32 @@ pub fn resolve_quant_for(kind: &str, requested: QuantFormat) -> QuantFormat {
         return requested;
     }
     match kind {
-        "cuda" => QuantFormat::Fp16,
+        "cuda" | "metal" => QuantFormat::Fp16,
         _ => QuantFormat::Q8_0,
+    }
+}
+
+fn build_single_metal_slot(
+    cfg: &CheckpointConfig,
+    weights: &LayaModelWeights,
+    quant: QuantFormat,
+) -> Result<BackendSlotSpec> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    {
+        let be = laya_metal::MetalBackend::load(cfg, weights, quant)?;
+        Ok(BackendSlotSpec {
+            device_label: "metal".to_string(),
+            effective_quant: quant,
+            is_spillover: false,
+            backend: Arc::new(be),
+        })
+    }
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    {
+        let _ = (cfg, weights, quant);
+        Err(LayaError::Config(
+            "native Metal backend is only available on macOS with the 'metal' feature".into(),
+        ))
     }
 }
 
