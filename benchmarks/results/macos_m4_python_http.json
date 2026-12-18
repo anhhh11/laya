@@ -1,0 +1,705 @@
+{
+  "host": {
+    "os": "macOS-27.2-arm64-arm-64bit-Mach-O",
+    "macos_version": "27.2",
+    "arch": "arm64",
+    "chip": "Apple M4",
+    "logical_cores": 10,
+    "p_cores": 4,
+    "e_cores": 6,
+    "ram_gb": 16.0,
+    "python": "3.13.5",
+    "torch": "2.15.0",
+    "mps_available": true,
+    "transformers": "5.27.0",
+    "onnxruntime": "1.32.0",
+    "ort_providers": [
+      "CoreMLExecutionProvider",
+      "AzureExecutionProvider",
+      "CPUExecutionProvider"
+    ],
+    "laya": "0.5.12"
+  },
+  "torch": [
+    {
+      "model": "multilingual",
+      "backend": "torch-cpu-fp32-4t",
+      "device": "cpu",
+      "dtype": "float32",
+      "load_ms": 1459.8,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 23.05,
+          "p95_ms": 23.12,
+          "mean_ms": 22.99,
+          "decisions_per_sec": 43.4
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 43.33,
+          "p95_ms": 43.37,
+          "mean_ms": 43.3,
+          "decisions_per_sec": 69.2
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 318.0,
+          "p95_ms": 318.82,
+          "mean_ms": 317.95,
+          "decisions_per_sec": 9.4
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 434.02,
+          "p95_ms": 436.01,
+          "mean_ms": 434.39,
+          "decisions_per_sec": 110.6
+        }
+      ]
+    },
+    {
+      "model": "multilingual",
+      "backend": "torch-mps-default",
+      "device": "mps",
+      "dtype": "auto(min_rows=5,torch.float16)",
+      "load_ms": 175.7,
+      "argmax_agreement_pct": 70.91,
+      "max_abs_dp_vs_ref": 0.0014,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 14.87,
+          "p95_ms": 15.37,
+          "mean_ms": 14.63,
+          "decisions_per_sec": 67.2
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 25.81,
+          "p95_ms": 27.22,
+          "mean_ms": 26.11,
+          "decisions_per_sec": 116.2
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 177.25,
+          "p95_ms": 177.63,
+          "mean_ms": 177.13,
+          "decisions_per_sec": 16.9
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 264.68,
+          "p95_ms": 265.44,
+          "mean_ms": 264.85,
+          "decisions_per_sec": 181.4
+        }
+      ]
+    },
+    {
+      "model": "multilingual",
+      "backend": "torch-mps-fp32",
+      "device": "mps",
+      "dtype": "float32",
+      "load_ms": 205.1,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 13.94,
+          "p95_ms": 14.2,
+          "mean_ms": 13.89,
+          "decisions_per_sec": 71.7
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 25.41,
+          "p95_ms": 25.62,
+          "mean_ms": 25.33,
+          "decisions_per_sec": 118.1
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 177.04,
+          "p95_ms": 177.2,
+          "mean_ms": 176.96,
+          "decisions_per_sec": 16.9
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 272.32,
+          "p95_ms": 273.37,
+          "mean_ms": 272.51,
+          "decisions_per_sec": 176.3
+        }
+      ]
+    },
+    {
+      "model": "multilingual",
+      "backend": "torch-mps-fp16",
+      "device": "mps",
+      "dtype": "float16",
+      "load_ms": 184.4,
+      "argmax_agreement_pct": 67.27,
+      "max_abs_dp_vs_ref": 0.0014,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 21.14,
+          "p95_ms": 21.21,
+          "mean_ms": 21.13,
+          "decisions_per_sec": 47.3
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 33.36,
+          "p95_ms": 33.46,
+          "mean_ms": 33.37,
+          "decisions_per_sec": 89.9
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 171.61,
+          "p95_ms": 172.28,
+          "mean_ms": 171.77,
+          "decisions_per_sec": 17.5
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 262.69,
+          "p95_ms": 262.87,
+          "mean_ms": 262.59,
+          "decisions_per_sec": 182.7
+        }
+      ]
+    },
+    {
+      "model": "multilingual",
+      "backend": "torch-mps-bf16",
+      "device": "mps",
+      "dtype": "bfloat16",
+      "load_ms": 172.3,
+      "argmax_agreement_pct": 67.27,
+      "max_abs_dp_vs_ref": 0.0152,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 21.15,
+          "p95_ms": 21.42,
+          "mean_ms": 21.13,
+          "decisions_per_sec": 47.3
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 33.41,
+          "p95_ms": 33.63,
+          "mean_ms": 33.43,
+          "decisions_per_sec": 89.8
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 172.06,
+          "p95_ms": 172.4,
+          "mean_ms": 171.87,
+          "decisions_per_sec": 17.4
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 263.97,
+          "p95_ms": 264.36,
+          "mean_ms": 263.66,
+          "decisions_per_sec": 181.8
+        }
+      ]
+    },
+    {
+      "model": "english",
+      "backend": "torch-cpu-fp32-4t",
+      "device": "cpu",
+      "dtype": "float32",
+      "load_ms": 142.5,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 66.64,
+          "p95_ms": 67.26,
+          "mean_ms": 66.68,
+          "decisions_per_sec": 15.0
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 115.84,
+          "p95_ms": 116.7,
+          "mean_ms": 115.58,
+          "decisions_per_sec": 25.9
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 847.91,
+          "p95_ms": 848.7,
+          "mean_ms": 847.81,
+          "decisions_per_sec": 3.5
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 1098.45,
+          "p95_ms": 1099.05,
+          "mean_ms": 1098.17,
+          "decisions_per_sec": 43.7
+        }
+      ]
+    },
+    {
+      "model": "english",
+      "backend": "torch-mps-default",
+      "device": "mps",
+      "dtype": "auto(min_rows=5,torch.float16)",
+      "load_ms": 222.4,
+      "argmax_agreement_pct": 70.91,
+      "max_abs_dp_vs_ref": 0.0013,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 28.61,
+          "p95_ms": 28.8,
+          "mean_ms": 28.64,
+          "decisions_per_sec": 34.9
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 57.27,
+          "p95_ms": 57.48,
+          "mean_ms": 57.31,
+          "decisions_per_sec": 52.4
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 473.83,
+          "p95_ms": 474.13,
+          "mean_ms": 473.8,
+          "decisions_per_sec": 6.3
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 647.11,
+          "p95_ms": 647.75,
+          "mean_ms": 647.16,
+          "decisions_per_sec": 74.2
+        }
+      ]
+    },
+    {
+      "model": "english",
+      "backend": "torch-mps-fp32",
+      "device": "mps",
+      "dtype": "float32",
+      "load_ms": 254.0,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 28.64,
+          "p95_ms": 28.94,
+          "mean_ms": 28.7,
+          "decisions_per_sec": 34.9
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 57.24,
+          "p95_ms": 57.31,
+          "mean_ms": 57.25,
+          "decisions_per_sec": 52.4
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 473.03,
+          "p95_ms": 473.22,
+          "mean_ms": 472.93,
+          "decisions_per_sec": 6.3
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 684.72,
+          "p95_ms": 685.65,
+          "mean_ms": 684.99,
+          "decisions_per_sec": 70.1
+        }
+      ]
+    },
+    {
+      "model": "english",
+      "backend": "torch-mps-fp16",
+      "device": "mps",
+      "dtype": "float16",
+      "load_ms": 229.6,
+      "argmax_agreement_pct": 67.27,
+      "max_abs_dp_vs_ref": 0.0013,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 47.57,
+          "p95_ms": 48.94,
+          "mean_ms": 47.91,
+          "decisions_per_sec": 21.0
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 77.24,
+          "p95_ms": 77.47,
+          "mean_ms": 77.26,
+          "decisions_per_sec": 38.8
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 450.55,
+          "p95_ms": 450.69,
+          "mean_ms": 450.56,
+          "decisions_per_sec": 6.7
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 647.5,
+          "p95_ms": 647.64,
+          "mean_ms": 647.42,
+          "decisions_per_sec": 74.1
+        }
+      ]
+    },
+    {
+      "model": "english",
+      "backend": "torch-mps-bf16",
+      "device": "mps",
+      "dtype": "bfloat16",
+      "load_ms": 237.7,
+      "argmax_agreement_pct": 69.09,
+      "max_abs_dp_vs_ref": 0.0051,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 47.52,
+          "p95_ms": 48.55,
+          "mean_ms": 47.82,
+          "decisions_per_sec": 21.0
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 77.28,
+          "p95_ms": 79.59,
+          "mean_ms": 78.07,
+          "decisions_per_sec": 38.8
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 450.34,
+          "p95_ms": 450.45,
+          "mean_ms": 450.32,
+          "decisions_per_sec": 6.7
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 647.96,
+          "p95_ms": 648.28,
+          "mean_ms": 648.01,
+          "decisions_per_sec": 74.1
+        }
+      ]
+    },
+    {
+      "model": "typed-decisions",
+      "backend": "torch-cpu-fp32-4t",
+      "device": "cpu",
+      "dtype": "float32",
+      "load_ms": 870.5,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 67.99,
+          "p95_ms": 69.92,
+          "mean_ms": 67.82,
+          "decisions_per_sec": 14.7
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 114.04,
+          "p95_ms": 114.15,
+          "mean_ms": 114.0,
+          "decisions_per_sec": 26.3
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 850.07,
+          "p95_ms": 850.52,
+          "mean_ms": 849.3,
+          "decisions_per_sec": 3.5
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 1099.88,
+          "p95_ms": 1105.14,
+          "mean_ms": 1100.69,
+          "decisions_per_sec": 43.6
+        }
+      ]
+    },
+    {
+      "model": "typed-decisions",
+      "backend": "torch-mps-default",
+      "device": "mps",
+      "dtype": "auto(min_rows=5,torch.float16)",
+      "load_ms": 229.6,
+      "argmax_agreement_pct": 70.91,
+      "max_abs_dp_vs_ref": 0.0006,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 28.65,
+          "p95_ms": 28.97,
+          "mean_ms": 28.72,
+          "decisions_per_sec": 34.9
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 57.26,
+          "p95_ms": 57.33,
+          "mean_ms": 57.26,
+          "decisions_per_sec": 52.4
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 472.8,
+          "p95_ms": 472.93,
+          "mean_ms": 472.76,
+          "decisions_per_sec": 6.3
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 646.45,
+          "p95_ms": 647.01,
+          "mean_ms": 646.48,
+          "decisions_per_sec": 74.3
+        }
+      ]
+    },
+    {
+      "model": "typed-decisions",
+      "backend": "torch-mps-fp32",
+      "device": "mps",
+      "dtype": "float32",
+      "load_ms": 272.3,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 28.75,
+          "p95_ms": 28.94,
+          "mean_ms": 28.76,
+          "decisions_per_sec": 34.8
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 57.3,
+          "p95_ms": 57.46,
+          "mean_ms": 57.29,
+          "decisions_per_sec": 52.4
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 473.69,
+          "p95_ms": 473.91,
+          "mean_ms": 473.64,
+          "decisions_per_sec": 6.3
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 687.17,
+          "p95_ms": 692.69,
+          "mean_ms": 688.02,
+          "decisions_per_sec": 69.9
+        }
+      ]
+    },
+    {
+      "model": "typed-decisions",
+      "backend": "torch-mps-fp16",
+      "device": "mps",
+      "dtype": "float16",
+      "load_ms": 235.3,
+      "argmax_agreement_pct": 67.27,
+      "max_abs_dp_vs_ref": 0.0006,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 47.41,
+          "p95_ms": 48.56,
+          "mean_ms": 47.76,
+          "decisions_per_sec": 21.1
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 77.46,
+          "p95_ms": 83.99,
+          "mean_ms": 79.04,
+          "decisions_per_sec": 38.7
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 450.41,
+          "p95_ms": 450.54,
+          "mean_ms": 450.37,
+          "decisions_per_sec": 6.7
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 652.78,
+          "p95_ms": 659.51,
+          "mean_ms": 654.14,
+          "decisions_per_sec": 73.5
+        }
+      ]
+    },
+    {
+      "model": "typed-decisions",
+      "backend": "torch-mps-bf16",
+      "device": "mps",
+      "dtype": "bfloat16",
+      "load_ms": 248.9,
+      "argmax_agreement_pct": 67.27,
+      "max_abs_dp_vs_ref": 0.0278,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 47.35,
+          "p95_ms": 48.31,
+          "mean_ms": 47.72,
+          "decisions_per_sec": 21.1
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 77.32,
+          "p95_ms": 80.55,
+          "mean_ms": 77.95,
+          "decisions_per_sec": 38.8
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 450.61,
+          "p95_ms": 450.95,
+          "mean_ms": 450.66,
+          "decisions_per_sec": 6.7
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 647.34,
+          "p95_ms": 648.21,
+          "mean_ms": 647.44,
+          "decisions_per_sec": 74.1
+        }
+      ]
+    }
+  ],
+  "onnx": [
+    {
+      "model": "multilingual",
+      "backend": "onnx-default",
+      "providers": [
+        "CPUExecutionProvider"
+      ],
+      "load_ms": 1423.4,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 22.38,
+          "p95_ms": 22.49,
+          "mean_ms": 20.79,
+          "decisions_per_sec": 44.7
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 44.77,
+          "p95_ms": 44.98,
+          "mean_ms": 44.52,
+          "decisions_per_sec": 67.0
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 535.66,
+          "p95_ms": 539.5,
+          "mean_ms": 536.36,
+          "decisions_per_sec": 5.6
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 725.47,
+          "p95_ms": 727.4,
+          "mean_ms": 725.65,
+          "decisions_per_sec": 66.2
+        }
+      ]
+    }
+  ],
+  "http": {
+    "device": "auto",
+    "boot_s": 1.66,
+    "rss_mb": 1614.8,
+    "health": {
+      "status": "ok",
+      "loaded": [
+        "multilingual"
+      ],
+      "revisions": {
+        "multilingual": null
+      },
+      "device": "metal",
+      "device_is_preference": false,
+      "checkpoint_devices": {
+        "multilingual": "metal"
+      },
+      "cpu_fallbacks": {
+        "multilingual": {
+          "count": 0,
+          "last_reason": null
+        }
+      }
+    },
+    "seq_multilingual_x1": {
+      "p50_ms": 10.64,
+      "min_ms": 10.24,
+      "p95_ms": 10.79
+    },
+    "seq_multilingual_x3": {
+      "p50_ms": 17.61,
+      "min_ms": 17.36,
+      "p95_ms": 19.98
+    },
+    "concurrent": {
+      "c16_x3": {
+        "requests": 128,
+        "errors": 0,
+        "req_per_sec": 70.6,
+        "decisions_per_sec": 211.7,
+        "p50_ms": 225.84,
+        "p95_ms": 232.6
+      },
+      "c32_x3": {
+        "requests": 192,
+        "errors": 0,
+        "req_per_sec": 71.4,
+        "decisions_per_sec": 214.2,
+        "p50_ms": 447.16,
+        "p95_ms": 463.88
+      }
+    }
+  }
+}

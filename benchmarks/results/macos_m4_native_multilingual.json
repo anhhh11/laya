@@ -1,0 +1,143 @@
+{
+  "host": {
+    "cpu_model": "Apple M4 (4P+6E)",
+    "simd_tier": "ARM64 NEON + DotProd + I8MM (smmla)",
+    "physical_cores": 10
+  },
+  "results": [
+    {
+      "model": "multilingual",
+      "device": "metal",
+      "backend_name": "metal-fp16",
+      "quant": "fp16",
+      "memory_mb": 619.49,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 7.438,
+          "p95_ms": 7.492,
+          "mean_ms": 7.42,
+          "decisions_per_sec": 134.8,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 16.68,
+          "p95_ms": 16.691,
+          "mean_ms": 16.678,
+          "decisions_per_sec": 179.9,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 153.161,
+          "p95_ms": 154.169,
+          "mean_ms": 153.336,
+          "decisions_per_sec": 19.6,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 210.103,
+          "p95_ms": 210.243,
+          "mean_ms": 210.092,
+          "decisions_per_sec": 228.5,
+          "zero_nan_inf": true
+        }
+      ]
+    },
+    {
+      "model": "multilingual",
+      "device": "cpu",
+      "backend_name": "cpu",
+      "quant": "q8_0",
+      "memory_mb": 137.26,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0243,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 26.001,
+          "p95_ms": 26.089,
+          "mean_ms": 25.96,
+          "decisions_per_sec": 38.5,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 69.387,
+          "p95_ms": 69.598,
+          "mean_ms": 69.09,
+          "decisions_per_sec": 43.4,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 623.476,
+          "p95_ms": 626.168,
+          "mean_ms": 622.779,
+          "decisions_per_sec": 4.8,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 696.7,
+          "p95_ms": 700.313,
+          "mean_ms": 694.924,
+          "decisions_per_sec": 69.1,
+          "zero_nan_inf": true
+        }
+      ]
+    },
+    {
+      "model": "multilingual",
+      "device": "webgpu",
+      "backend_name": "wgpu-q8_0",
+      "quant": "q8_0",
+      "memory_mb": 350.1,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0172,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 48.32,
+          "p95_ms": 48.426,
+          "mean_ms": 47.886,
+          "decisions_per_sec": 20.9,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 93.831,
+          "p95_ms": 94.116,
+          "mean_ms": 93.829,
+          "decisions_per_sec": 32.0,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 782.936,
+          "p95_ms": 787.757,
+          "mean_ms": 782.798,
+          "decisions_per_sec": 3.8,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 1039.159,
+          "p95_ms": 1040.329,
+          "mean_ms": 1039.322,
+          "decisions_per_sec": 46.2,
+          "zero_nan_inf": true
+        }
+      ]
+    }
+  ],
+  "recommended": {
+    "device": "metal",
+    "quant": "fp16",
+    "threads": 10
+  }
+}

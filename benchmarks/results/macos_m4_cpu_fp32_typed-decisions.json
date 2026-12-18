@@ -1,0 +1,57 @@
+{
+  "host": {
+    "cpu_model": "Apple M4 (4P+6E)",
+    "simd_tier": "ARM64 NEON + DotProd + I8MM (smmla)",
+    "physical_cores": 10
+  },
+  "results": [
+    {
+      "model": "typed-decisions",
+      "device": "cpu",
+      "backend_name": "cpu",
+      "quant": "fp32",
+      "memory_mb": 1410.86,
+      "argmax_agreement_pct": 100.0,
+      "max_abs_dp_vs_ref": 0.0,
+      "workloads": [
+        {
+          "workload": "short_x1",
+          "p50_ms": 69.333,
+          "p95_ms": 69.676,
+          "mean_ms": 69.332,
+          "decisions_per_sec": 14.4,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "short_x3",
+          "p50_ms": 124.674,
+          "p95_ms": 135.793,
+          "mean_ms": 126.95,
+          "decisions_per_sec": 23.6,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "long_x3",
+          "p50_ms": 1231.188,
+          "p95_ms": 1235.451,
+          "mean_ms": 1231.176,
+          "decisions_per_sec": 2.4,
+          "zero_nan_inf": true
+        },
+        {
+          "workload": "batch16x3",
+          "p50_ms": 1228.599,
+          "p95_ms": 1232.939,
+          "mean_ms": 1228.716,
+          "decisions_per_sec": 39.1,
+          "zero_nan_inf": true
+        }
+      ]
+    }
+  ],
+  "recommended": {
+    "device": "cpu",
+    "quant": "fp32",
+    "threads": 10
+  }
+}

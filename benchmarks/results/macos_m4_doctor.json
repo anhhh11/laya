@@ -1,0 +1,96 @@
+{
+  "status": "ok",
+  "os": "macos",
+  "arch": "aarch64",
+  "cpu_model": "Apple M4 (4P+6E)",
+  "simd_tier": "ARM64 NEON + DotProd + I8MM (smmla)",
+  "logical_cores": 10,
+  "physical_or_big_cores": 10,
+  "selected_cpu_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "total_ram_mb": 16384,
+  "available_ram_mb": 8894,
+  "cuda_devices": [],
+  "metal_devices": [
+    {
+      "index": 0,
+      "name": "Apple M4",
+      "unified_memory": true,
+      "recommended_max_working_set_mb": 12124
+    }
+  ],
+  "wgpu_adapters": [
+    {
+      "index": 0,
+      "name": "Apple M4",
+      "backend": "Metal",
+      "device_type": "IntegratedGpu",
+      "is_software": false
+    }
+  ],
+  "available_backends": [
+    "metal",
+    "webgpu",
+    "cpu",
+    "hybrid"
+  ],
+  "recommended": {
+    "device": "metal",
+    "quant": "fp16",
+    "threads": 10
+  },
+  "models_dir": "./models",
+  "checkpoints": [
+    {
+      "name": "english",
+      "path": "./models/laya",
+      "valid": true,
+      "has_config": true,
+      "has_agent_config": true,
+      "has_tokenizer": true,
+      "has_weights": true
+    },
+    {
+      "name": "multilingual",
+      "path": "./models/laya-multilingual",
+      "valid": true,
+      "has_config": true,
+      "has_agent_config": true,
+      "has_tokenizer": true,
+      "has_weights": true
+    },
+    {
+      "name": "typed-decisions",
+      "path": "./models/laya-typed-decisions",
+      "valid": true,
+      "has_config": true,
+      "has_agent_config": true,
+      "has_tokenizer": true,
+      "has_weights": true
+    }
+  ],
+  "discovered_loras": [],
+  "port_check": {
+    "port": 7885,
+    "status": "available"
+  },
+  "selftest": {
+    "passed": true,
+    "backend": "metal-fp16",
+    "device_info": "Apple M4 (Native Metal, UnifiedMemory)",
+    "quant": "fp16",
+    "finite": true,
+    "deterministic": true,
+    "elapsed_ms": 3.16
+  }
+}
