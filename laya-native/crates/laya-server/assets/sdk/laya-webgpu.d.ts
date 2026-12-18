@@ -50,9 +50,9 @@ export interface InitOutput {
     readonly layabrowserengine_loadLoraFromBytes: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
     readonly layabrowserengine_loadLoraFromUrls: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
     readonly layabrowserengine_predict: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => any;
-    readonly __wasm_bindgen_func_elem_1742: (a: number, b: number, c: number, d: any) => void;
-    readonly __wasm_bindgen_func_elem_1759: (a: number, b: number, c: any, d: any) => void;
-    readonly __wasm_bindgen_func_elem_549: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_1737: (a: number, b: number, c: number, d: any) => void;
+    readonly __wasm_bindgen_func_elem_1754: (a: number, b: number, c: any, d: any) => void;
+    readonly __wasm_bindgen_func_elem_544: (a: number, b: number, c: any) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;
     readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
